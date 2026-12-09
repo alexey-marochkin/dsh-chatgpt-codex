@@ -1,4 +1,4 @@
-window.__ModuleLoader__.load({ id: 'dsh-chatgpt-codex', factory: require => {
+window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: require => {
   const React = require('react');
   const { createPortal } = require('react-dom');
   const { Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -273,7 +273,8 @@ window.__ModuleLoader__.load({ id: 'dsh-chatgpt-codex', factory: require => {
     const formatPercent = number => new Intl.NumberFormat(ru ? 'ru' : 'en', { maximumFractionDigits: 1 }).format(number) + '%';
     const date = seconds => seconds ? new Date(seconds * 1000).toLocaleString(ru ? 'ru-RU' : 'en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' }) : text('не указано', 'not provided');
     const period = seconds => seconds === 604800 ? text('Неделя', 'Weekly') : seconds % 86400 === 0 ? `${seconds / 86400} ${text('дн.', 'days')}` : seconds % 3600 === 0 ? `${seconds / 3600} ${text('ч', 'hours')}` : `${Math.round(seconds / 60)} ${text('мин', 'min')}`;
-    const caption = text('Неделя: ', 'Weekly: ') + (percent === null ? '—' : formatPercent(percent));
+    const remaining = percent === null ? '—' : formatPercent(percent);
+    const caption = text('Неделя: ', 'Weekly: ') + remaining;
     if (settings) return h('section', { className: 'dsh-quota-settings', 'aria-label': text('Лимиты подписки', 'Plan limits') },
       h('div', { className: 'dsh-quota-heading' },
         h('strong', null, text('Лимиты подписки', 'Plan limits'))),
@@ -297,7 +298,9 @@ window.__ModuleLoader__.load({ id: 'dsh-chatgpt-codex', factory: require => {
       h('button', { type: 'button', className: 'dsh-quota-pill', 'aria-haspopup': 'dialog', 'aria-expanded': open, 'aria-label': text('Остаток недельного лимита ChatGPT', 'ChatGPT weekly limit remaining'), onClick: () => { setOpen(!open); if (!open) update('quota'); } },
         h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true },
           h('circle', { cx: 8, cy: 8, r: 6, fill: 'none', stroke: 'currentColor', strokeWidth: 2, opacity: 0.25 }),
-          percent !== null && h('circle', { className: 'dsh-quota-remaining' + (quotaColor(percent) ? ' ' + quotaColor(percent) : ''), cx: 8, cy: 8, r: 6, fill: 'none', stroke: 'currentColor', strokeWidth: 2, pathLength: 100, strokeDasharray: `${percent} 100`, transform: 'rotate(-90 8 8)' })), caption)),
+          percent !== null && h('circle', { className: 'dsh-quota-remaining' + (quotaColor(percent) ? ' ' + quotaColor(percent) : ''), cx: 8, cy: 8, r: 6, fill: 'none', stroke: 'currentColor', strokeWidth: 2, pathLength: 100, strokeDasharray: `${percent} 100`, transform: 'rotate(-90 8 8)' })),
+        h('span', { className: 'dsh-quota-full' }, caption),
+        h('span', { className: 'dsh-quota-short' }, text('Н: ', 'W: ') + remaining))),
       warnings.some(item => item.expiresAt > Date.now()) && h('span', { className: 'dsh-reset-warning', role: 'status' },
         ...warnings.filter(item => item.expiresAt > Date.now()).map(item => h('span', { key: item.id }, text('Срок действия сброса истекает ', 'A reset expires ') + date(item.expiresAt / 1000))),
         h('button', { type: 'button', onClick: () => setResetsOpen(true) }, text('Посмотреть сбросы', 'View resets')),
@@ -429,6 +432,16 @@ window.__ModuleLoader__.load({ id: 'dsh-chatgpt-codex', factory: require => {
         .dsh-chatgpt-codex p { margin: 0 0 12px; }
         .dsh-quota-anchor { display: inline-flex; }
         .dsh-quota-pill { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-tertiary, #aaa); padding: 2px 6px; font-family: inherit; font-size: var(--dsh-content-font-size-secondary, 13px); white-space: nowrap; cursor: pointer; }
+        .dsh-quota-pill > svg { display: block; flex: 0 0 16px; width: 16px; min-width: 16px; height: 16px; }
+        .dsh-quota-pill .dsh-quota-short { display: none; }
+        @media (max-width: 560px) {
+          [data-composer-dock]:has(.dsh-quota-anchor), [data-dsh-mobile-center] [data-composer-dock]:has([data-composer-stats]):has(.dsh-quota-anchor) { align-items: center; column-gap: 4px !important; }
+          [data-dsh-mobile-center] [data-composer-dock]:has(.dsh-quota-anchor):has([data-composer-stats]) [data-slot="conversation.composer.dock"] > :is(.dsh-quota-anchor,.devos-guardian) { flex: 0 0 auto !important; align-self: center; }
+          .dsh-quota-anchor { flex: none; align-items: center; }
+          .dsh-quota-pill { gap: 3px; padding: 1px 2px; line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px)); font-variant-numeric: tabular-nums; }
+          .dsh-quota-pill .dsh-quota-full { display: none; }
+          .dsh-quota-pill .dsh-quota-short { display: inline; }
+        }
         .dsh-quota-pill:hover { color: var(--dsw-alias-label-primary, #eee); background: var(--dsw-alias-interactive-bg-hover); }
         .dsh-quota-remaining.dsh-quota-low { color: var(--dsw-alias-state-error-primary, #dc2626); }
         .dsh-quota-remaining.dsh-quota-warning { color: var(--dsw-alias-state-warning-primary, #b58b00); }

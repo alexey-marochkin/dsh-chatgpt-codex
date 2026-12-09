@@ -163,6 +163,13 @@ test('настройки используют общий вход без вто�
   assert.doesNotMatch(rendered, /Подключить лимиты|Отключить лимиты|Войти в лимиты|второй шаг/);
 });
 
+test('компактная подпись недельного лимита сохраняет процент и кольцо', () => {
+  const tree = renderQuota({ status: 'connected', data: { weekly: { remainingPercent: 86 }, windows: [] } }, false);
+  assert.match(tree, /Неделя: 86%/);
+  assert.match(tree, /Н: 86%/);
+  assert.match(tree, /"className":"dsh-quota-remaining"/);
+});
+
 test('индикатор красный строго ниже 20%, но не для неизвестных или устаревших данных', () => {
   for (const [percent, status, fetchedAt, expected] of [
     [19.9, 'connected', Date.now(), true], [0, 'connected', Date.now(), true],
