@@ -24,13 +24,19 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         h('path', { d: 'M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z' }))));
   }
 
+  // Переключает расширенное окно контекста (1M токенов) для поддерживающих его моделей подписки.
+  function ContextButton({ enabled, disabled, onClick, model, language }) {
+    const hint = language === 'ru' ? '1M: расширенное контекстное окно до 1 млн токенов. Длинные диалоги быстрее расходуют лимит подписки. Настройка этой модели общая для чатов.' : '1M: extended context window up to 1M tokens. Long conversations use plan limits faster. Shared across chats for this model.';
+    return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-1m' + (enabled ? ' dsh-codex-1m-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Контекст 1M ' : '1M context ') + model, disabled, onClick, title: hint }, '1M'));
+  }
+
   // Ограничивает переключатель выбранной моделью нашего поставщика; смена модели пересоздаёт состояние.
   function FastMenu({ directory, ...props }) {
     const state = React.useSyncExternalStore(callback => directory.subscribe(callback), () => directory.getSnapshot());
     return state.current?.provider === 'chatgpt-codex' ? h(FastMenuControl, { ...props, key: state.current.model, model: state.current.model }) : null;
   }
 
-  // Читает и сохраняет тот же режим, что в настройках; устаревшие ответы после смены модели игнорируются.
+  // Читает и сохраняет те же режимы, что в настройках; устаревшие ответы после смены модели игнорируются.
   function FastMenuControl({ model, send, language, locked, reportFailure }) {
     const [state, setState] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -51,19 +57,23 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     }, [send]);
     const row = state?.catalog?.rows.find(item => item.id === model && item.supported);
     const tier = row?.tiers.includes('priority') ? 'priority' : row?.tiers.includes('fast') ? 'fast' : null;
-    if (!tier || !state?.hasCredential || !state.configured) return null;
+    const canExtend = Boolean(row?.extendedContext);
+    if ((!tier && !canExtend) || !state?.hasCredential || !state.configured) return null;
     const enabled = ['priority', 'fast'].includes(state.speeds?.[model]);
+    const contextEnabled = Boolean(state.extendedContext?.[model]);
     // Меняет только явно выбранную модель, не отправляя запрос генерации и не меняя рассуждение.
-    async function toggle() {
+    async function change(action, payload, messageRu, messageEn) {
       if (locked || changing.current) return;
       changing.current = true;
       revision.current++;
       setBusy(true);
-      try { const next = await send('speed', { model, tier: enabled ? 'default' : tier }); if (alive.current) setState(next); }
-      catch { if (alive.current) reportFailure(language === 'ru' ? 'Не удалось изменить ускорение Codex.' : 'Could not change Codex acceleration.'); }
+      try { const next = await send(action, payload); if (alive.current) setState(next); }
+      catch { if (alive.current) reportFailure(language === 'ru' ? messageRu : messageEn); }
       finally { changing.current = false; if (alive.current) setBusy(false); }
     }
-    return h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Ускорение Codex' : 'Codex acceleration'), h(FastButton, { enabled, disabled: locked || busy, onClick: toggle, model, language }));
+    const fastRow = tier ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Ускорение Codex' : 'Codex acceleration'), h(FastButton, { enabled, disabled: locked || busy, onClick: () => change('speed', { model, tier: enabled ? 'default' : tier }, 'Не удалось изменить ускорение Codex.', 'Could not change Codex acceleration.'), model, language })) : null;
+    const contextRow = canExtend ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Контекст 1M' : '1M context'), h(ContextButton, { enabled: contextEnabled, disabled: locked || busy, onClick: () => change('extended-context', { model, enabled: !contextEnabled }, 'Не удалось изменить размер контекста.', 'Could not change context window.'), model, language })) : null;
+    return fastRow && contextRow ? h('div', { className: 'dsh-codex-options-group' }, fastRow, contextRow) : (fastRow ?? contextRow);
   }
 
   // Нативная подсказка открывается над таблицей и закрывается по Escape или клику снаружи.
@@ -399,16 +409,17 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         actionError && h('p', { role: 'alert' }, t.failed),
         h('p', null, (language === 'ru' ? 'Источник: ' : 'Source: ') + ({ network: language === 'ru' ? 'сервер' : 'server', cache: language === 'ru' ? 'кэш' : 'cache', expired: language === 'ru' ? 'кэш истёк' : 'expired cache', none: '—' }[state.catalog.source] ?? '—') + (state.catalog.fetchedAt ? ' · ' + new Date(state.catalog.fetchedAt).toLocaleString(language) : '')),
         state.catalog.error && h('p', { role: 'status' }, (language === 'ru' ? 'Ошибка обновления: ' : 'Refresh error: ') + state.catalog.error),
-        h('p', null, language === 'ru' ? 'Уровень рассуждения по умолчанию применяется, когда в чате выбран вариант «По умолчанию». Явный выбор в чате важнее. Молния — отдельное ускорение с повышенным расходом квоты.' : 'The default reasoning level applies when the chat uses Default. Explicit chat choices take precedence. Lightning is separate acceleration with increased quota usage.'),
+        h('p', null, language === 'ru' ? 'Уровень рассуждения по умолчанию применяется, когда в чате выбран вариант «По умолчанию». Явный выбор в чате важнее. Молния — отдельное ускорение, 1M — расширенное окно контекста до 1 млн токенов (оба режима могут быстрее расходовать квоту).' : 'The default reasoning level applies when the chat uses Default. Explicit chat choices take precedence. Lightning toggles acceleration and 1M enables the 1M-token context window (both may use quota faster).'),
         h('table', { style: { width: '100%', textAlign: 'left' } },
-          h('thead', null, h('tr', null, h('th', null, language === 'ru' ? 'Модель' : 'Model'), h('th', null, language === 'ru' ? 'Рассуждение по умолчанию / ускорение' : 'Default reasoning / acceleration'))),
+          h('thead', null, h('tr', null, h('th', null, language === 'ru' ? 'Модель' : 'Model'), h('th', null, language === 'ru' ? 'Рассуждение по умолчанию / режимы' : 'Default reasoning / modes'))),
           h('tbody', null, state.catalog.rows.map(row => h('tr', { key: row.id },
             h('td', { style: { overflowWrap: 'anywhere' } }, row.id, row.experimental && h(ExperimentalHint, { model: row.id, language })),
             h('td', null, row.supported ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
               h('select', { 'aria-label': (language === 'ru' ? 'Рассуждение по умолчанию ' : 'Default reasoning ') + row.id, disabled: busy || pending || !state.configured, value: row.efforts?.includes(state.reasoningDefaults?.[row.id]) ? state.reasoningDefaults[row.id] : 'default', onChange: event => act('reasoning-default', { model: row.id, tier: event.target.value }) },
                 h('option', { value: 'default' }, language === 'ru' ? 'По умолчанию' : 'Default'),
                 (row.efforts ?? []).map(level => h('option', { key: level, value: level }, language === 'ru' ? ({ minimal: 'Минимальное', low: 'Низкое', medium: 'Среднее', high: 'Высокое', xhigh: 'Очень высокое', max: 'Максимальное' }[level] ?? level) : level))),
-              row.tiers.some(tier => tier === 'priority' || tier === 'fast') && h(FastButton, { enabled: ['priority', 'fast'].includes(state.speeds?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('speed', { model: row.id, tier: ['priority', 'fast'].includes(state.speeds?.[row.id]) ? 'default' : row.tiers.includes('priority') ? 'priority' : 'fast' }) }))
+              row.tiers.some(tier => tier === 'priority' || tier === 'fast') && h(FastButton, { enabled: ['priority', 'fast'].includes(state.speeds?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('speed', { model: row.id, tier: ['priority', 'fast'].includes(state.speeds?.[row.id]) ? 'default' : row.tiers.includes('priority') ? 'priority' : 'fast' }) }),
+              row.extendedContext && h(ContextButton, { enabled: Boolean(state.extendedContext?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('extended-context', { model: row.id, enabled: !state.extendedContext?.[row.id] }) }))
 
               : (language === 'ru' ? 'Нужна поддержка в адаптере DSH/pi-ai' : 'Requires DSH/pi-ai adapter support'))))))),
       footerTarget ? createPortal(applyButton, footerTarget) : applyButton,
@@ -483,6 +494,11 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         .dsh-codex-settings-dialog button.dsh-codex-fast:hover, button.dsh-codex-fast:hover { border-color: var(--dsw-alias-border-l3, #777); }
         button.dsh-codex-fast:focus-visible { outline: 2px solid var(--dsw-alias-label-link, #a99aff); outline-offset: 2px; }
         button.dsh-codex-fast:disabled { opacity: .5; cursor: default; }
+        .dsh-codex-settings-dialog button.dsh-codex-1m, button.dsh-codex-1m { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-width: 34px; height: 30px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l3, #555); border-radius: 7px; background: transparent; color: var(--dsw-alias-label-tertiary, #aaa); font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 1; cursor: pointer; }
+        .dsh-codex-settings-dialog button.dsh-codex-1m:hover, button.dsh-codex-1m:hover { border-color: var(--dsw-alias-label-primary, #ddd); color: var(--dsw-alias-label-primary, #ddd); }
+        .dsh-codex-settings-dialog button.dsh-codex-1m.dsh-codex-1m-on, button.dsh-codex-1m.dsh-codex-1m-on { border-color: transparent; background: var(--dsw-alias-button-primary-fill, #ddd); color: var(--dsw-alias-label-primary-foreground, #111); }
+        button.dsh-codex-1m:focus-visible { outline: 2px solid var(--dsw-alias-label-link, #a99aff); outline-offset: 2px; }
+        button.dsh-codex-1m:disabled { opacity: .5; cursor: default; }
         .dsh-codex-fast-menu { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 12px; font-size: 13px; }
         .dsh-codex-settings-dialog button.dsh-experimental-mark { margin-left: 6px; padding: 2px 5px; color: var(--dsw-alias-state-warning-primary, #eab308); background: transparent; border: 0; cursor: pointer; }
         .dsh-experimental-popup { position: fixed; inset: auto; left: clamp(8px, anchor(left), calc(100vw - min(17rem, 90vw) - 8px)); bottom: calc(anchor(top) + 4px); width: max-content; max-width: min(17rem, 90vw); box-sizing: border-box; margin: 0; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l3, #555); border-radius: 7px; background: var(--dsw-alias-bg-module-platform, #29292c); color: var(--dsw-alias-label-primary, #eee); font-size: 13px; }

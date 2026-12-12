@@ -18,7 +18,7 @@ import { withExperimentalModels, catalogRows, speedProvider } from './catalog.js
 
 export const name = 'chatgpt-codex';
 export const inject = ['llm', 'credentials', 'connection', 'settings'];
-export const Config = z.object({ providers: z.dict(z.object({ speeds: z.dict(z.string()).default({}), reasoningDefaults: z.dict(z.string()).default({}) })).default({}).volatile() });
+export const Config = z.object({ providers: z.dict(z.object({ speeds: z.dict(z.string()).default({}), reasoningDefaults: z.dict(z.string()).default({}), extendedContext: z.dict(z.boolean()).default({}) })).default({}).volatile() });
 const ROUTE = 'chatgpt-codex';
 const TITLE = 'ChatGPT - Codex';
 
@@ -30,7 +30,7 @@ export async function apply(ctx, config) {
   const configured = () => config.providers.get()[ROUTE] !== undefined;
   ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber));
   ctx.llm.registerConfigurableProviders([{ provider: ROUTE, displayName: TITLE, settingsNs, settingsPath: ['providers', ROUTE], nativeAuth: { env: [], oauth: true } }]);
-  ctx.on('loader/volatile-update', () => ctx.emit('llm/models-updated', ROUTE));
+  ctx.on('loader/volatile-update', () => updateProfiles());
   // Сохраняем прежний ключ лимитов: этот вход теперь общий для моделей и статистики.
   const credentials = credentialStore(ctx.credentials, credentialKey(ROUTE, 'limits'));
   const provider = openaiCodexProvider();
@@ -92,19 +92,19 @@ export async function apply(ctx, config) {
   const catalogCache = createCatalogCache(ctx.get('dshHomePath')?.('cache', 'chatgpt-codex', 'catalog.json'));
   const savedGrant = await credentials.read();
   const cachedCatalog = await catalogCache.read(savedGrant?.accountId);
+  let activeCatalog = cachedCatalog;
   let diagnostics = { source: cachedCatalog ? 'cache' : 'none', fetchedAt: cachedCatalog ? cachedCatalog.expiresAt - 86400000 : null, rows: catalogRows(cachedCatalog, known), error: null };
-  let available = cachedCatalog ? selectModels(cachedCatalog, known) : [];
+  let available = [];
   let cacheExpiresAt = cachedCatalog?.expiresAt;
   let initialRefresh = false;
   let catalogRevision = 0;
   let profiles;
   let attempt;
   let loading;
-  let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: available.length };
-  journal.write('info', 'connector.started', { configured: configured(), hasCredential: state.status === 'stored' });
 
   // Собирает профиль для экспортируемого адаптера версии 0.2.2-rc.3.
   function updateProfiles() {
+    available = activeCatalog ? selectModels(activeCatalog, known, config.providers.get()[ROUTE]?.extendedContext) : [];
     profiles = new Map([['openai-codex', {
       provider: 'openai-codex', displayName: TITLE, piProvider: { ...speedProvider(provider, id => {
         const selected = config.providers.get()[ROUTE]?.speeds?.[id] ?? 'default';
@@ -117,6 +117,8 @@ export async function apply(ctx, config) {
     ctx.emit('llm/models-updated', ROUTE);
   }
   updateProfiles();
+  let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: available.length };
+  journal.write('info', 'connector.started', { configured: configured(), hasCredential: state.status === 'stored' });
   const inner = new PiAiAdapter({
     profiles: () => profiles, auth: { credentials }, resolveApiKey: async () => undefined,
     resolveAttachments: () => ctx.get('attachments'),
@@ -141,12 +143,12 @@ export async function apply(ctx, config) {
       });
       if (!response.ok) throw new Error(`CATALOG_HTTP_${response.status}`);
       const catalog = await response.json();
-      const selected = selectModels(catalog, known);
+      const selected = selectModels(catalog, known, config.providers.get()[ROUTE]?.extendedContext);
       if (revision !== catalogRevision || (await credentials.read())?.accountId !== grant.accountId) return;
-      available = selected;
+      activeCatalog = catalog;
       diagnostics = { source: 'network', fetchedAt: Date.now(), rows: catalogRows(catalog, known), error: null };
       cacheExpiresAt = undefined;
-      state = { status: 'connected', modelCount: available.length };
+      state = { status: 'connected', modelCount: selected.length };
       updateProfiles();
       await catalogCache.save(grant.accountId, catalog);
       journal.write('info', 'catalog.succeeded', { operationId, modelCount: available.length, durationMs: Date.now() - started });
@@ -161,7 +163,7 @@ export async function apply(ctx, config) {
   // Не допускает использования восстановленного каталога после истечения срока хранения.
   function expireCachedCatalog() {
     if (cacheExpiresAt && Date.now() >= cacheExpiresAt) {
-      available = [];
+      activeCatalog = null;
       diagnostics = { ...diagnostics, source: 'expired', rows: [] };
       cacheExpiresAt = undefined;
       updateProfiles();
@@ -221,6 +223,7 @@ export async function apply(ctx, config) {
     const code = error?.code ?? error?.cause?.code;
     if (code === 'EADDRINUSE' || error?.message?.includes('Port ')) return 'PORT_BUSY';
     if (error?.message === 'INVALID_SPEED') return 'INVALID_SPEED';
+    if (error?.message === 'INVALID_CONTEXT') return 'INVALID_CONTEXT';
     if (/^CATALOG_HTTP_\d{3}$/.test(error?.message)) return error.message;
     return 'LOGIN_FAILED';
   }
@@ -264,7 +267,7 @@ export async function apply(ctx, config) {
         await loading?.catch(() => {});
         await catalogCache.clear();
         cacheExpiresAt = undefined;
-        available = [];
+        activeCatalog = null;
         diagnostics = { source: 'none', fetchedAt: null, rows: [], error: null };
         updateProfiles();
         state = { status: 'stored', modelCount: 0 };
@@ -328,6 +331,16 @@ export async function apply(ctx, config) {
         if (!configured() || !row || !(action === 'speed' ? row.tiers.includes(tier) : tier === 'default' || row.efforts.includes(tier))) throw new Error('INVALID_SPEED');
         await ctx.settings.mutate(settingsNs, [{ op: 'set', path: ['providers', ROUTE, action === 'speed' ? 'speeds' : 'reasoningDefaults', model], value: tier }]);
       }
+      if (action === 'extended-context') {
+        const body = await request.text();
+        if (body.length > 1024) throw new Error('INVALID_CONTEXT');
+        const { model, enabled } = JSON.parse(body);
+        expireCachedCatalog();
+        const row = diagnostics.rows.find(item => item.id === model && item.supported && item.extendedContext);
+        if (!configured() || !row || typeof enabled !== 'boolean') throw new Error('INVALID_CONTEXT');
+        await ctx.settings.mutate(settingsNs, [{ op: 'set', path: ['providers', ROUTE, 'extendedContext', model], value: enabled }]);
+        updateProfiles();
+      }
       if (action === 'login') startLogin();
       if (action === 'cancel') await cancel();
       if (action === 'logout') {
@@ -340,7 +353,7 @@ export async function apply(ctx, config) {
         await quota.logout();
         // Очищаем также неиспользуемый вход SIWC от версий до 0.5.0.
         await ctx.credentials.deleteRecord(credentialKey(ROUTE, 'account'));
-        available = [];
+        activeCatalog = null;
         diagnostics = { source: 'none', fetchedAt: null, rows: [], error: null };
         state = { status: 'signed-out', modelCount: 0 };
         updateProfiles();
@@ -364,13 +377,13 @@ export async function apply(ctx, config) {
         attempt.answer(value);
       }
       expireCachedCatalog();
-      return Response.json({ ...state, catalog: diagnostics, reasoningDefaults: config.providers.get()[ROUTE]?.reasoningDefaults ?? {}, speeds: config.providers.get()[ROUTE]?.speeds ?? {}, hasCredential: Boolean(await credentials.read()), configured: configured() }, { headers: { 'Cache-Control': 'no-store' } });
+      return Response.json({ ...state, catalog: diagnostics, reasoningDefaults: config.providers.get()[ROUTE]?.reasoningDefaults ?? {}, speeds: config.providers.get()[ROUTE]?.speeds ?? {}, extendedContext: config.providers.get()[ROUTE]?.extendedContext ?? {}, hasCredential: Boolean(await credentials.read()), configured: configured() }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (action === 'apply') journal.write('error', 'settings.save.failed', { settingsNs, detail: settingsDiagnostic(error) });
       return Response.json({ ...state, hasCredential: Boolean(await credentials.read()), error: action === 'apply' ? 'SAVE_FAILED' : failure(error), ...(action === 'apply' ? { detail: settingsDiagnostic(error) } : {}) }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
     }
   }
-  for (const action of ['reasoning-default', 'speed', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
+  for (const action of ['reasoning-default', 'speed', 'extended-context', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
     ctx.connection.fetch.register({ path: `/api/chatgpt-codex/${action}`, methods: [['status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST'], requestBody: 'buffered', fetch: request => handle(action, request) });
   }
 }

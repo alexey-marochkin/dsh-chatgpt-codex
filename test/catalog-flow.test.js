@@ -17,7 +17,7 @@ const catalog = { models: [{ slug: 'model', visibility: 'list', display_name: 'M
 async function start(directory, fetch, accountId = 'account') {
   let grant = accountId ? { accountId, access: 'test-token' } : undefined;
   let adapter;
-  const configuration = { 'chatgpt-codex': { speeds: {}, reasoningDefaults: {} } };
+  const configuration = { 'chatgpt-codex': { speeds: {}, reasoningDefaults: {}, extendedContext: {} } };
   const routes = new Map();
   const provider = { getModels: () => [{ id: 'model', reasoning: true }], auth: { oauth: {} } };
   const context = {
@@ -144,6 +144,23 @@ test('настройка скорости принимает только реж
   assert.equal((await app.call('speed', {model:'other',tier:'priority'})).status, 400);
   const result = await (await app.call('speed', {model:'model',tier:'priority'})).json();
   assert.equal(result.speeds.model, 'priority');
+});
+
+test('переключатель 1M контекста обновляет окно Astra на лету и отклоняет неподдерживаемые модели', async t => {
+  const app = await start(await directory(t), async () => Response.json({ models: [
+    { slug: 'gpt-6.3-astra', visibility: 'list', context_window: 272000, max_context_window: 872000 },
+    { slug: 'model', visibility: 'list', context_window: 272000, max_context_window: 272000 }
+  ] }));
+  await app.call('refresh');
+  assert.equal((await app.adapter.listModels()).find(item => item.id === 'gpt-6.3-astra').contextWindow, 272000);
+  assert.equal((await app.call('extended-context', { model: 'model', enabled: true })).status, 400);
+  assert.equal((await app.call('extended-context', { model: 'gpt-6.3-astra', enabled: 'yes' })).status, 400);
+  const enabled = await (await app.call('extended-context', { model: 'gpt-6.3-astra', enabled: true })).json();
+  assert.equal(enabled.extendedContext['gpt-6.3-astra'], true);
+  assert.equal((await app.adapter.listModels()).find(item => item.id === 'gpt-6.3-astra').contextWindow, 1000000);
+  const disabled = await (await app.call('extended-context', { model: 'gpt-6.3-astra', enabled: false })).json();
+  assert.equal(disabled.extendedContext['gpt-6.3-astra'], false);
+  assert.equal((await app.adapter.listModels()).find(item => item.id === 'gpt-6.3-astra').contextWindow, 272000);
 });
 
 

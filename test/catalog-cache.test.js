@@ -48,10 +48,11 @@ test('повреждённый кэш игнорируется, очистка �
 
 test('кэш сохраняет только разрешённые скорости и метаданные синтеза моделей после перезапуска', async t => {
   const f = await fixture(t);
-  await f.open().save('account', {models:[{slug:'model',visibility:'list',context_window:400000,input_modalities:['text','image','audio'],supports_search_tool:true,service_tiers:[{id:'priority',secret:'private'},{id:'ultrafast'},{id:'arbitrary'}]}]});
+  await f.open().save('account', {models:[{slug:'model',visibility:'list',context_window:272000,max_context_window:872000,input_modalities:['text','image','audio'],supports_search_tool:true,service_tiers:[{id:'priority',secret:'private'},{id:'ultrafast'},{id:'arbitrary'}]}]});
   const saved = (await f.open().read('account')).models[0];
   assert.deepEqual(saved.service_tiers, [{id:'default'},{id:'priority'},{id:'ultrafast'}]);
-  assert.equal(saved.context_window, 400000);
+  assert.equal(saved.context_window, 272000);
+  assert.equal(saved.max_context_window, 872000);
   assert.deepEqual(saved.input_modalities, ['text','image']);
   assert.equal(saved.supports_search_tool, true);
   assert.doesNotMatch(await readFile(f.file, 'utf8'), /private|arbitrary|audio/);

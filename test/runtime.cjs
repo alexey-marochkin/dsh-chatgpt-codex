@@ -38,9 +38,17 @@ async function main() {
     configure() { return () => {}; },
     async mutate(namespace, operations) {
       assert.equal(namespace, 'chatgpt-codex');
-      assert.deepEqual(operations, [{ op: 'set', path: ['providers', 'chatgpt-codex'], value: { speeds: {} } }]);
-      if (refuseSave) throw new Error('TEST_SAVE_REFUSED');
-      configured = { 'chatgpt-codex': { speeds: {} } };
+      if (refuseSave) {
+        assert.deepEqual(operations, [{ op: 'set', path: ['providers', 'chatgpt-codex'], value: { speeds: {} } }]);
+        throw new Error('TEST_SAVE_REFUSED');
+      }
+      for (const op of operations) {
+        if (op.path.length === 2) configured = { 'chatgpt-codex': op.value };
+        if (op.path.length === 4) {
+          configured['chatgpt-codex'][op.path[2]] ??= {};
+          configured['chatgpt-codex'][op.path[2]][op.path[3]] = op.value;
+        }
+      }
     }
   });
   global.fetch = async (url, options) => {
@@ -85,6 +93,12 @@ async function main() {
   const astraInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');
   assert.equal(astraInfo.context.contextWindow, 272000);
   assert.deepEqual(astraInfo.reasoning.efforts.map(item => item.id), ['low', 'medium', 'high', 'xhigh', 'max']);
+  const toggleOn = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: true }) }));
+  assert.equal(toggleOn.status, 200);
+  assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 1000000);
+  const toggleOff = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: false }) }));
+  assert.equal(toggleOff.status, 200);
+  assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 272000);
   const futureInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.9-future');
   assert.equal(futureInfo.context.contextWindow, 400000);
   assert.deepEqual(futureInfo.reasoning.efforts.map(item => item.id), ['low', 'high', 'max']);

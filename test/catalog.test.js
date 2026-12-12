@@ -12,19 +12,29 @@ test('каталог автоматически поддерживает нов�
   ] }, [{id:'known'}]);
   assert.deepEqual(rows, [
     {id:'known',supported:true,tiers:['default','priority','ultrafast'],efforts:[]},
-    {id:'gpt-6.4-astra',supported:true,experimental:true,tiers:['default','priority'],efforts:['low','xhigh']},
+    {id:'gpt-6.4-astra',supported:true,experimental:true,extendedContext:true,tiers:['default','priority'],efforts:['low','xhigh']},
     {id:'audio-only',supported:false,tiers:['default'],efforts:[]}
   ]);
 });
 
-test('тарифы gpt-6.3-astra заданы явно, а будущие модели получают синтезированный дескриптор', () => {
-  const known = withExperimentalModels([]);
-  const [astra, future] = selectModels({ models: [
-    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] },
+test('тарифы gpt-6.3-astra заданы явно, 1M контекст включается по настройке, а будущие модели получают синтезированный дескриптор', () => {
+  const known = withExperimentalModels([{ id: 'gpt-5.5', contextWindow: 272000, cost: { tiers: [{ inputTokensAbove: 272000 }] } }]);
+  const serverCatalog = { models: [
+    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', context_window: 272000, max_context_window: 872000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] },
+    { slug: 'gpt-5.5', display_name: 'GPT-5.5', visibility: 'list', context_window: 272000, max_context_window: 272000 },
     { slug: 'gpt-7-sol', display_name: 'GPT-7-Sol', visibility: 'list', context_window: 600000, input_modalities: ['text'], supports_search_tool: false, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'xhigh' }] }
-  ] }, known);
+  ] };
+  const rows = catalogRows(serverCatalog, known);
+  assert.equal(rows.find(row => row.id === 'gpt-6.3-astra').extendedContext, true);
+  assert.equal(rows.find(row => row.id === 'gpt-5.5').extendedContext, undefined);
+  assert.equal(rows.find(row => row.id === 'gpt-7-sol').extendedContext, undefined);
+  const [astra, legacy, future] = selectModels(serverCatalog, known);
   assert.equal(astra.name, 'GPT-6.3-Astra');
   assert.equal(astra.contextWindow, 272000);
+  assert.equal(legacy.contextWindow, 272000);
+  const [astra1m, legacyIgnored] = selectModels(serverCatalog, known, { 'gpt-6.3-astra': true, 'gpt-5.5': true });
+  assert.equal(astra1m.contextWindow, 1000000);
+  assert.equal(legacyIgnored.contextWindow, 272000);
   assert.equal(astra.cost.input, 8);
   assert.equal(astra.cost.output, 40);
   assert.equal(astra.thinkingLevelMap.off, null);

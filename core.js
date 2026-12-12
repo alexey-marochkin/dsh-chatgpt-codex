@@ -16,11 +16,11 @@ export function credentialStore(db, key) {
 }
 
 // Собирает доступные аккаунту чат-модели, автоматически синтезируя дескрипторы для новых релизов сервера.
-export function selectModels(catalog, known) {
+export function selectModels(catalog, known, extendedContext) {
   if (!Array.isArray(catalog?.models)) throw new Error('INVALID_MODEL_CATALOG');
   const result = [];
   for (const entry of catalog.models) {
-    const model = resolveCatalogModel(entry, known);
+    const model = resolveCatalogModel(entry, known, Boolean(extendedContext?.[entry?.slug]));
     if (model && !result.some(item => item.id === model.id)) result.push(model);
   }
   return result;

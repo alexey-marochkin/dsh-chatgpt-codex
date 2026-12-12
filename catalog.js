@@ -1,4 +1,5 @@
 const IMAGE_LIMITS = { images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } } };
+export const EXTENDED_CONTEXT_WINDOW = 1000000;
 
 // Дополняет встроенный каталог известными тарифами Pi (earendil-works/pi, 03808d77); встроенная запись всегда приоритетна.
 export function withExperimentalModels(native) {
@@ -32,18 +33,26 @@ export function reasoningLevels(entry, known) {
     && (known.thinkingLevelMap?.[level] ?? level) === level);
 }
 
+// Определяет поддержку расширенного контекста (1M) по потолку сервера или известным моделям с длинным окном.
+export function supportsExtendedContext(entry, base, defaultWindow = base?.contextWindow ?? 272000) {
+  if (!base || defaultWindow >= EXTENDED_CONTEXT_WINDOW) return false;
+  if (Number.isInteger(entry?.max_context_window) && entry.max_context_window > 0) return entry.max_context_window > defaultWindow;
+  return /(?:^|-)astra(?:$|-)/i.test(entry?.slug ?? '') || (entry?.slug !== 'gpt-5.5' && Array.isArray(base.cost?.tiers) && base.cost.tiers.length > 0);
+}
+
 // Возвращает дескриптор известной модели или синтезирует его по метаданным /codex/models для новых релизов.
 // entry — запись модели из ответа сервера OpenAI, known — список моделей, известных установленному pi-ai.
-export function resolveCatalogModel(entry, known) {
+export function resolveCatalogModel(entry, known, extended = false) {
   if (entry?.visibility !== 'list' || typeof entry.slug !== 'string' || !entry.slug) return null;
   const modalities = Array.isArray(entry.input_modalities)
     ? ['text', 'image'].filter(item => entry.input_modalities.includes(item))
     : undefined;
   if (modalities && !modalities.includes('text')) return null;
   const contextWindow = Number.isInteger(entry.context_window) && entry.context_window > 0 ? entry.context_window : undefined;
+  const maxContextWindow = Number.isInteger(entry.max_context_window) && entry.max_context_window > 0 ? entry.max_context_window : undefined;
   const existing = known.find(item => item.id === entry.slug);
   const input = modalities ?? ['text', 'image'];
-  const windowSize = contextWindow ?? 272000;
+  const windowSize = contextWindow ?? existing?.contextWindow ?? 272000;
   const base = existing ?? {
     id: entry.slug, name: entry.slug, experimental: true, type: 'chat', provider: 'openai-codex', api: 'openai-codex-responses',
     baseUrl: 'https://chatgpt.com/backend-api', input, contextWindow: windowSize, maxTokens: Math.min(128000, windowSize),
@@ -57,10 +66,13 @@ export function resolveCatalogModel(entry, known) {
     ...(input.includes('image') ? { inputLimits: IMAGE_LIMITS } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   };
+  const resolvedWindow = extended && supportsExtendedContext(entry, base, windowSize)
+    ? Math.max(EXTENDED_CONTEXT_WINDOW, maxContextWindow ?? 0)
+    : contextWindow;
   const efforts = reasoningLevels(entry, base);
   return {
     ...base,
-    ...(existing && contextWindow ? { contextWindow } : {}),
+    ...(resolvedWindow ? { contextWindow: resolvedWindow } : {}),
     ...(existing && modalities ? { input: modalities } : {}),
     ...(Array.isArray(entry.supported_reasoning_levels) ? {
       reasoning: efforts.length > 0,
@@ -79,7 +91,15 @@ export function catalogRows(catalog, known) {
     if (!advertised.length && Array.isArray(model.additional_speed_tiers) && model.additional_speed_tiers.includes('fast')) advertised.push('priority');
     const tiers = ['default', ...['priority', 'fast', 'ultrafast'].filter(tier => advertised.includes(tier))];
     const descriptor = resolveCatalogModel(model, known);
-    rows.set(model.slug, { id: model.slug, supported: Boolean(descriptor), ...(descriptor?.experimental ? { experimental: true } : {}), tiers, efforts: reasoningLevels(model, descriptor) });
+    const extendedContext = Boolean(descriptor && supportsExtendedContext(model, descriptor));
+    rows.set(model.slug, {
+      id: model.slug,
+      supported: Boolean(descriptor),
+      ...(descriptor?.experimental ? { experimental: true } : {}),
+      ...(extendedContext ? { extendedContext: true } : {}),
+      tiers,
+      efforts: reasoningLevels(model, descriptor)
+    });
   }
   return [...rows.values()];
 }

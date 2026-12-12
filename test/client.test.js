@@ -200,11 +200,13 @@ test('полоски подробной панели используют пор
 });
 
 
-test('панель показывает ошибку каталога, неизвестные модели и только доступные скорости', () => {
-  const { rendered } = renderCard('connected', true, { configured:true, speeds:{model:'ultrafast'}, catalog:{source:'cache',fetchedAt:1000,error:'CATALOG_HTTP_503',rows:[{id:'model',supported:true,tiers:['default','priority']},{id:'new-model',supported:false,tiers:['default']}]}});
+test('панель показывает ошибку каталога, неизвестные модели, доступные скорости и переключатель 1M', () => {
+  const { rendered } = renderCard('connected', true, { configured:true, speeds:{model:'ultrafast'}, extendedContext:{'gpt-6.3-astra':true}, catalog:{source:'cache',fetchedAt:1000,error:'CATALOG_HTTP_503',rows:[{id:'model',supported:true,tiers:['default','priority']},{id:'gpt-6.3-astra',supported:true,extendedContext:true,tiers:['default','priority']},{id:'new-model',supported:false,tiers:['default']}]}});
   assert.match(rendered, /CATALOG_HTTP_503/);
   assert.match(rendered, /Нужна поддержка в адаптере DSH/);
   assert.match(rendered, /"enabled":false/);
+  assert.match(rendered, /"model":"gpt-6\.3-astra"/);
+  assert.match(rendered, /"enabled":true/);
   assert.doesNotMatch(rendered, /"value":"ultrafast"/);
   assert.match(rendered, /Рассуждение по умолчанию model/);
 });
