@@ -18,8 +18,11 @@ export function createCatalogCache(file, now = Date.now) {
         const data = JSON.parse(await readFile(file, 'utf8'));
         if (data.version !== 1 || data.account !== accountKey(accountId) || !Number.isFinite(data.fetchedAt)
           || now() < data.fetchedAt || now() - data.fetchedAt >= MAX_AGE || !Array.isArray(data.models)
-          || !data.models.every(model => model && typeof model.slug === 'string' && model.visibility === 'list'
-            && (model.display_name === undefined || typeof model.display_name === 'string'))) return null;
+          || !data.models.every(model => model && typeof model.slug === 'string' && model.slug && model.visibility === 'list'
+            && (model.display_name === undefined || typeof model.display_name === 'string')
+            && (model.context_window === undefined || (Number.isInteger(model.context_window) && model.context_window > 0))
+            && (model.input_modalities === undefined || (Array.isArray(model.input_modalities) && model.input_modalities.every(item => item === 'text' || item === 'image')))
+            && (model.supports_search_tool === undefined || typeof model.supports_search_tool === 'boolean'))) return null;
         return { models: data.models, expiresAt: data.fetchedAt + MAX_AGE };
       } catch { return null; }
     },
@@ -28,8 +31,16 @@ export function createCatalogCache(file, now = Date.now) {
       if (!file || !accountId) return;
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
-        const models = catalog.models.filter(model => model?.visibility === 'list' && typeof model.slug === 'string')
-          .map(model => ({ slug: model.slug, visibility: 'list', ...(Array.isArray(model.supported_reasoning_levels) ? { supported_reasoning_levels: model.supported_reasoning_levels.filter(item => ['minimal','low','medium','high','xhigh','max'].includes(item?.effort)).map(item => ({ effort: item.effort })) } : {}), ...(model.service_tiers || model.additional_speed_tiers ? { service_tiers: catalogRows({ models: [model] }, [])[0].tiers.map(id => ({ id })) } : {}), ...(typeof model.display_name === 'string' ? { display_name: model.display_name } : {}) }));
+        const models = catalog.models.filter(model => model?.visibility === 'list' && typeof model.slug === 'string' && model.slug)
+          .map(model => ({
+            slug: model.slug, visibility: 'list',
+            ...(Array.isArray(model.supported_reasoning_levels) ? { supported_reasoning_levels: model.supported_reasoning_levels.filter(item => ['minimal','low','medium','high','xhigh','max'].includes(item?.effort)).map(item => ({ effort: item.effort })) } : {}),
+            ...(model.service_tiers || model.additional_speed_tiers ? { service_tiers: catalogRows({ models: [model] }, [])[0].tiers.map(id => ({ id })) } : {}),
+            ...(typeof model.display_name === 'string' ? { display_name: model.display_name } : {}),
+            ...(Number.isInteger(model.context_window) && model.context_window > 0 ? { context_window: model.context_window } : {}),
+            ...(Array.isArray(model.input_modalities) ? { input_modalities: model.input_modalities.filter(item => item === 'text' || item === 'image') } : {}),
+            ...(typeof model.supports_search_tool === 'boolean' ? { supports_search_tool: model.supports_search_tool } : {})
+          }));
         await mkdir(dirname(file), { recursive: true });
         await writeFile(temporary, JSON.stringify({ version: 1, account: accountKey(accountId), fetchedAt: now(), models }), { mode: 0o600 });
         await rename(temporary, file);

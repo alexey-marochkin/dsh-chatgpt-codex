@@ -130,7 +130,7 @@ export async function apply(ctx, config) {
     const started = Date.now();
     const revision = catalogRevision;
     journal.write('info', 'catalog.started', { operationId });
-    // Передаём версию встроенного клиента pi-ai; каталог пересекаем с поддерживаемыми им моделями.
+    // Запрашиваем серверный каталог подписки и формируем дескрипторы моделей для адаптера DSH.
     loading = (async () => {
       const grant = await credentials.read();
       if (!grant) return;

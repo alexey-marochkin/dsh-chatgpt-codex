@@ -1,7 +1,10 @@
-// Дополняет встроенный каталог описаниями Pi (earendil-works/pi, cead615b); встроенная запись всегда приоритетна.
+const IMAGE_LIMITS = { images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } } };
+
+// Дополняет встроенный каталог известными тарифами Pi (earendil-works/pi, 03808d77); встроенная запись всегда приоритетна.
 export function withExperimentalModels(native) {
   const models = [...native];
   for (const [id, contextWindow, input, output, cacheRead, cacheWrite] of [
+    ['gpt-6.3-astra', 272000, 8, 40, 0.4, 10],
     ['gpt-6.2-astra', 272000, 8, 40, 0.4, 10],
     ['gpt-6.2-sol', 500000, 2, 10, 0.1, 2.5],
     ['gpt-6.1-terra', 500000, 1, 5, 0.05, 1.25]
@@ -11,7 +14,7 @@ export function withExperimentalModels(native) {
       baseUrl: 'https://chatgpt.com/backend-api', input: ['text', 'image'], contextWindow, maxTokens: 128000, reasoning: true,
       thinkingLevelMap: { off: id === 'gpt-6.1-terra' ? 'none' : null, minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
       compat: { supportsOpenAIGrammarTools: true, supportsAdditionalTools: true, supportsToolSearch: true, supportsMidConvoSystemMessages: true },
-      inputLimits: { images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } } },
+      inputLimits: IMAGE_LIMITS,
       cost: { input, output, cacheRead, cacheWrite, tiers: [{ inputTokensAbove: 272000, input: input * 2, output: output * 1.5, cacheRead: cacheRead * 2, cacheWrite: cacheWrite * 2 }] }
     });
   }
@@ -29,15 +32,53 @@ export function reasoningLevels(entry, known) {
     && (known.thinkingLevelMap?.[level] ?? level) === level);
 }
 
+// Возвращает дескриптор известной модели или синтезирует его по метаданным /codex/models для новых релизов.
+// entry — запись модели из ответа сервера OpenAI, known — список моделей, известных установленному pi-ai.
+export function resolveCatalogModel(entry, known) {
+  if (entry?.visibility !== 'list' || typeof entry.slug !== 'string' || !entry.slug) return null;
+  const modalities = Array.isArray(entry.input_modalities)
+    ? ['text', 'image'].filter(item => entry.input_modalities.includes(item))
+    : undefined;
+  if (modalities && !modalities.includes('text')) return null;
+  const contextWindow = Number.isInteger(entry.context_window) && entry.context_window > 0 ? entry.context_window : undefined;
+  const existing = known.find(item => item.id === entry.slug);
+  const input = modalities ?? ['text', 'image'];
+  const windowSize = contextWindow ?? 272000;
+  const base = existing ?? {
+    id: entry.slug, name: entry.slug, experimental: true, type: 'chat', provider: 'openai-codex', api: 'openai-codex-responses',
+    baseUrl: 'https://chatgpt.com/backend-api', input, contextWindow: windowSize, maxTokens: Math.min(128000, windowSize),
+    reasoning: Array.isArray(entry.supported_reasoning_levels),
+    thinkingLevelMap: { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
+    compat: {
+      supportsOpenAIGrammarTools: true, supportsAdditionalTools: true,
+      supportsToolSearch: typeof entry.supports_search_tool === 'boolean' ? entry.supports_search_tool : true,
+      supportsMidConvoSystemMessages: true
+    },
+    ...(input.includes('image') ? { inputLimits: IMAGE_LIMITS } : {}),
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  };
+  const efforts = reasoningLevels(entry, base);
+  return {
+    ...base,
+    ...(existing && contextWindow ? { contextWindow } : {}),
+    ...(existing && modalities ? { input: modalities } : {}),
+    ...(Array.isArray(entry.supported_reasoning_levels) ? {
+      reasoning: efforts.length > 0,
+      thinkingLevelMap: Object.fromEntries(['off', ...LEVELS].map(level => [level, efforts.includes(level) ? level : null]))
+    } : (!existing ? { reasoning: false, thinkingLevelMap: {} } : {})),
+    name: typeof entry.display_name === 'string' && entry.display_name ? entry.display_name : base.name
+  };
+}
+
 // Показывает только видимые модели и известные режимы, объявленные сервером для каждой модели.
 export function catalogRows(catalog, known) {
   const rows = new Map();
   for (const model of catalog?.models ?? []) {
-    if (model?.visibility !== 'list' || typeof model.slug !== 'string') continue;
+    if (model?.visibility !== 'list' || typeof model.slug !== 'string' || !model.slug) continue;
     const advertised = Array.isArray(model.service_tiers) ? model.service_tiers.map(tier => tier?.id) : [];
     if (!advertised.length && Array.isArray(model.additional_speed_tiers) && model.additional_speed_tiers.includes('fast')) advertised.push('priority');
     const tiers = ['default', ...['priority', 'fast', 'ultrafast'].filter(tier => advertised.includes(tier))];
-    const descriptor = known.find(item => item.id === model.slug);
+    const descriptor = resolveCatalogModel(model, known);
     rows.set(model.slug, { id: model.slug, supported: Boolean(descriptor), ...(descriptor?.experimental ? { experimental: true } : {}), tiers, efforts: reasoningLevels(model, descriptor) });
   }
   return [...rows.values()];

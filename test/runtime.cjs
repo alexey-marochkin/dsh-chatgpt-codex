@@ -38,9 +38,9 @@ async function main() {
     configure() { return () => {}; },
     async mutate(namespace, operations) {
       assert.equal(namespace, 'chatgpt-codex');
-      assert.deepEqual(operations, [{ op: 'set', path: ['providers', 'chatgpt-codex'], value: {} }]);
+      assert.deepEqual(operations, [{ op: 'set', path: ['providers', 'chatgpt-codex'], value: { speeds: {} } }]);
       if (refuseSave) throw new Error('TEST_SAVE_REFUSED');
-      configured = { 'chatgpt-codex': {} };
+      configured = { 'chatgpt-codex': { speeds: {} } };
     }
   });
   global.fetch = async (url, options) => {
@@ -51,7 +51,11 @@ async function main() {
     }
     assert.equal(String(url), 'https://chatgpt.com/backend-api/codex/models?client_version=1.3.0');
     assert.equal(options.headers.Authorization, 'Bearer quota-only-token');
-    return Response.json({ models: [{ slug: 'gpt-6.1-sol', display_name: 'GPT-6.1 Sol', visibility: 'list' }] });
+    return Response.json({ models: [
+      { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1 Sol', visibility: 'list' },
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }] },
+      { slug: 'gpt-6.9-future', display_name: 'GPT-6.9 Future', visibility: 'list', context_window: 400000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] }
+    ] });
   };
   const plugin = await import(pathToFileURL(path.resolve(__dirname, '../index.js')));
   assert.deepEqual(plugin.Config({}).providers.get(), {});
@@ -68,14 +72,22 @@ async function main() {
   const refusal = await refused.json();
   assert.equal(refusal.error, 'SAVE_FAILED');
   assert.equal(refusal.status, 'connected');
-  assert.equal(refusal.modelCount, 1);
+  assert.equal(refusal.modelCount, 3);
   refuseSave = false;
   assert.equal((await requestApply()).status, 200);
   const models = await adapter.listModels();
   assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.1-sol'));
+  assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.3-astra'));
+  assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.9-future'));
   assert(!models.some(model => model.id === 'gpt-5.3-codex-spark'));
   const info = await adapter.resolveModel('chatgpt-codex', 'gpt-6.1-sol');
   assert.equal(info.provider, 'chatgpt-codex');
+  const astraInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');
+  assert.equal(astraInfo.context.contextWindow, 272000);
+  assert.deepEqual(astraInfo.reasoning.efforts.map(item => item.id), ['low', 'medium', 'high', 'xhigh', 'max']);
+  const futureInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.9-future');
+  assert.equal(futureInfo.context.contextWindow, 400000);
+  assert.deepEqual(futureInfo.reasoning.efforts.map(item => item.id), ['low', 'high', 'max']);
   const status = await routes.get('/api/chatgpt-codex/status').fetch(new Request('http://localhost/api/chatgpt-codex/status'));
   const text = await status.text();
   assert(!text.includes('quota-only-token'));

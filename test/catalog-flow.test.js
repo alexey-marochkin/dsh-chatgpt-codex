@@ -116,17 +116,23 @@ test('выход во время обновления не позволяет п
 });
 
 
-test('диагностика показывает неизвестную модель, ошибку и источник после перезапуска', async t => {
+test('новая чат-модель автоматически доступна в списке и после перезапуска из кэша', async t => {
   const dir = await directory(t);
-  const app = await start(dir, async () => Response.json({ models: [...catalog.models, {slug:'new-model',visibility:'list'}] }));
+  const app = await start(dir, async () => Response.json({ models: [...catalog.models, {slug:'new-model',visibility:'list',context_window:400000,service_tiers:[{id:'priority'}],supported_reasoning_levels:[{effort:'high'}]}, {slug:'audio-only',visibility:'list',input_modalities:['audio']}] }));
   let state = await (await app.call('refresh')).json();
   assert.equal(state.catalog.source, 'network');
-  assert.equal(state.catalog.rows.find(row => row.id === 'new-model').supported, false);
+  assert.equal(state.catalog.rows.find(row => row.id === 'new-model').supported, true);
+  assert.equal(state.catalog.rows.find(row => row.id === 'new-model').experimental, true);
+  assert.equal(state.catalog.rows.find(row => row.id === 'audio-only').supported, false);
+  assert.equal((await app.adapter.listModels()).some(item => item.id === 'new-model'), true);
+  assert.equal((await app.call('speed', {model:'new-model',tier:'priority'})).status, 200);
+  assert.equal((await app.call('reasoning-default', {model:'new-model',tier:'high'})).status, 200);
   const restarted = await start(dir, async () => new Response('', {status:503}));
   state = await (await restarted.call('refresh')).json();
   assert.equal(state.catalog.source, 'cache');
   assert.equal(state.catalog.error, 'CATALOG_HTTP_503');
-  assert.equal(state.catalog.rows.length, 2);
+  assert.equal(state.catalog.rows.length, 3);
+  assert.equal((await restarted.adapter.listModels()).find(item => item.id === 'new-model').contextWindow, 400000);
   state = await (await restarted.call('logout')).json();
   assert.deepEqual(state.catalog.rows, []);
 });

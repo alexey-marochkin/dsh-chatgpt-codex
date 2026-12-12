@@ -31,9 +31,20 @@ test('обновление токена сохраняется, undefined не �
   assert.equal(db.records.get('other').payload.access, 'other');
 });
 
-test('каталог содержит только доступные аккаунту и известные адаптеру модели', () => {
+test('каталог включает видимые модели аккаунта, синтезирует новые и пропускает скрытые или не-текстовые', () => {
   const known = [{ id: 'sol', name: 'Sol' }, { id: 'spark', name: 'Spark' }];
-  assert.deepEqual(selectModels({ models: [{ slug: 'sol', display_name: 'My Sol', visibility: 'list' }, { slug: 'spark', visibility: 'hidden' }, { slug: 'future', visibility: 'list' }] }, known), [{ id: 'sol', name: 'My Sol' }]);
+  const selected = selectModels({ models: [
+    { slug: 'sol', display_name: 'My Sol', visibility: 'list' },
+    { slug: 'spark', visibility: 'hidden' },
+    { slug: 'voice', visibility: 'list', input_modalities: ['audio'] },
+    { slug: 'future', display_name: 'Future GPT', visibility: 'list', context_window: 400000 }
+  ] }, known);
+  assert.equal(selected.length, 2);
+  assert.deepEqual(selected[0], { id: 'sol', name: 'My Sol' });
+  assert.equal(selected[1].id, 'future');
+  assert.equal(selected[1].name, 'Future GPT');
+  assert.equal(selected[1].contextWindow, 400000);
+  assert.equal(selected[1].reasoning, false);
   assert.throws(() => selectModels({ error: 'bad' }, known));
 });
 

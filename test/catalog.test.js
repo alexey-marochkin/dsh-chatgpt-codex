@@ -1,14 +1,43 @@
 import { selectModels } from '../core.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { catalogRows, speedProvider } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider } from '../catalog.js';
 
-test('диагностика отличает неизвестные модели и разрешает только объявленные скорости', () => {
+test('каталог автоматически поддерживает новые чат-модели, отсекая не-текстовые и лишние скорости', () => {
   const rows = catalogRows({ models: [
     {slug:'known',visibility:'list',service_tiers:[{id:'default'},{id:'priority'},{id:'ultrafast'},{id:'unknown'}]},
-    {slug:'new',visibility:'list'}, {slug:'hidden',visibility:'hide'}
+    {slug:'gpt-6.4-astra',visibility:'list',supported_reasoning_levels:[{effort:'low'},{effort:'xhigh'},{effort:'ultra'}],service_tiers:[{id:'priority'}]},
+    {slug:'audio-only',visibility:'list',input_modalities:['audio']},
+    {slug:'hidden',visibility:'hide'}
   ] }, [{id:'known'}]);
-  assert.deepEqual(rows, [{id:'known',supported:true,tiers:['default','priority','ultrafast'],efforts:[]},{id:'new',supported:false,tiers:['default'],efforts:[]}]);
+  assert.deepEqual(rows, [
+    {id:'known',supported:true,tiers:['default','priority','ultrafast'],efforts:[]},
+    {id:'gpt-6.4-astra',supported:true,experimental:true,tiers:['default','priority'],efforts:['low','xhigh']},
+    {id:'audio-only',supported:false,tiers:['default'],efforts:[]}
+  ]);
+});
+
+test('тарифы gpt-6.3-astra заданы явно, а будущие модели получают синтезированный дескриптор', () => {
+  const known = withExperimentalModels([]);
+  const [astra, future] = selectModels({ models: [
+    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] },
+    { slug: 'gpt-7-sol', display_name: 'GPT-7-Sol', visibility: 'list', context_window: 600000, input_modalities: ['text'], supports_search_tool: false, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'xhigh' }] }
+  ] }, known);
+  assert.equal(astra.name, 'GPT-6.3-Astra');
+  assert.equal(astra.contextWindow, 272000);
+  assert.equal(astra.cost.input, 8);
+  assert.equal(astra.cost.output, 40);
+  assert.equal(astra.thinkingLevelMap.off, null);
+  assert.equal(astra.thinkingLevelMap.minimal, null);
+  assert.equal(astra.thinkingLevelMap.max, 'max');
+  assert.equal(future.name, 'GPT-7-Sol');
+  assert.equal(future.experimental, true);
+  assert.equal(future.contextWindow, 600000);
+  assert.deepEqual(future.input, ['text']);
+  assert.equal(future.inputLimits, undefined);
+  assert.equal(future.compat.supportsToolSearch, false);
+  assert.deepEqual(future.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(future.thinkingLevelMap.xhigh, 'xhigh');
 });
 
 test('скорость доходит до payload, сохраняет обработчик, reasoning и инструменты', async () => {
