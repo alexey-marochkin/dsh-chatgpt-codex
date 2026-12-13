@@ -17,7 +17,7 @@ import { createQuota } from './quota.js';
 import { createResets } from './resets.js';
 import { createCatalogCache } from './catalog-cache.js';
 import { createResetWarnings } from './reset-warnings.js';
-import { withExperimentalModels, catalogRows, speedProvider } from './catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextActive } from './catalog.js';
 
 export const name = 'chatgpt-codex';
 export const inject = ['llm', 'credentials', 'connection', 'settings'];
@@ -46,7 +46,7 @@ export async function apply(ctx, config) {
     const main = !options.purpose && (llmApi.isAgentLoopRequest?.(options) ||
       (call && call.id === options.sessionId && call.history === options.toolHistory));
     const routed = { ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' };
-    if (main && options.sessionId && globalThis[Symbol.for('billion-context.native-ws-intercept')] === true) {
+    if (main && options.sessionId && billionContextActive()) {
       return mainStream(routed, dispatch);
     }
     return dispatch(routed);

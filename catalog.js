@@ -104,15 +104,27 @@ export function catalogRows(catalog, known) {
   return [...rows.values()];
 }
 
-// Добавляет скорость после преобразований streamSimple, сохраняя штатный транспорт и обработчик payload.
+// После выгрузки Billion Context оболочка WebSocket остаётся, но без живого прокси шлёт запросы напрямую.
+export function billionContextActive() {
+  return globalThis[Symbol.for('billion-context.native-ws-intercept')] === true &&
+    globalThis[Symbol.for('billion-context.native-intercept-state')] != null;
+}
+
+// Готовит бюджет и скорость после преобразований streamSimple, сохраняя штатный транспорт.
 export function speedProvider(provider, resolveSpeed) {
   return { ...provider, streamSimple(model, context, options) {
     const tier = resolveSpeed(model.id);
+    const main = options?.headers?.['x-bili-plugin-agent'] === 'main';
     // pi-ai кеширует WebSocket по аккаунту и сессии, не учитывая назначение запроса.
     // Вспомогательный вызов не должен занимать или наследовать сокет основного хода.
-    const isolated = globalThis[Symbol.for('billion-context.native-ws-intercept')] === true &&
-      options?.headers?.['x-bili-plugin-agent'] !== 'main';
+    const isolated = !main && billionContextActive();
     return provider.streamSimple(model, context, { ...options, ...(isolated ? { cacheRetention: 'none' } : {}), onPayload: async (body, requestModel) => {
+      // pi-ai урезает ответ по несжатой истории. Прокси резервирует исходный бюджет,
+      // а затем ограничивает его по сжатому входу, в том числе при инструментах в additional_tools.
+      if (main && billionContextActive() && Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens > 0) {
+        const budget = Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens, model.contextWindow);
+        if (Number.isSafeInteger(budget) && budget > body.max_output_tokens) body = { ...body, max_output_tokens: budget };
+      }
       const payload = await options?.onPayload?.(body, requestModel) ?? body;
       return { ...payload, service_tier: tier };
     } });

@@ -58,15 +58,43 @@ test('скорость доходит до payload, сохраняет обра�
   assert.deepEqual(await options.onPayload({model:'m'}), {model:'m',tools:['tool'],service_tier:'priority'});
 });
 
+const flag = Symbol.for('billion-context.native-ws-intercept');
+const state = Symbol.for('billion-context.native-intercept-state');
+
+// Имитирует установку перехватчика и живое состояние прокси в изолированном процессе тестов.
+function enableProxy(t) {
+  globalThis[flag] = true;
+  globalThis[state] = {};
+  t.after(() => { delete globalThis[flag]; delete globalThis[state]; });
+}
+
 test('при активном billion-context служебные вызовы не используют WebSocket чата', t => {
-  const flag = Symbol.for('billion-context.native-ws-intercept');
-  t.after(() => { delete globalThis[flag]; });
   const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'default');
   const call = headers => provider.streamSimple({ id: 'm' }, {}, { sessionId: 's', headers, cacheRetention: 'short' });
   assert.equal(call({}).cacheRetention, 'short');
-  globalThis[flag] = true;
+  enableProxy(t);
   assert.equal(call({}).cacheRetention, 'none');
   assert.equal(call({ 'x-bili-plugin-agent': 'main' }).cacheRetention, 'short');
+});
+
+test('основной запрос возвращает прокси бюджет до сжатия, не превышая лимиты запроса и модели', async t => {
+  enableProxy(t);
+  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'priority');
+  const model = { id: 'm', contextWindow: 1000000, maxTokens: 64000 };
+  const headers = { 'x-bili-plugin-agent': 'main' };
+  const body = { max_output_tokens: 16, input: [{ type: 'additional_tools', tools: [{ name: 'tool' }] }] };
+  const send = (payload, options = {}) => provider.streamSimple(model, {}, { headers, ...options }).onPayload(payload, model);
+  assert.deepEqual(await send(body), { ...body, max_output_tokens: 64000, service_tier: 'priority' });
+  assert.equal(body.max_output_tokens, 16);
+  assert.equal((await send({ max_output_tokens: 2048 }, { maxTokens: 8192 })).max_output_tokens, 8192);
+  assert.equal((await send(body, { maxTokens: 99000 })).max_output_tokens, 64000);
+  assert.equal((await send(body, { maxTokens: 16 })).max_output_tokens, 16);
+  assert.equal((await send(body, { headers: {} })).max_output_tokens, 16);
+  assert.equal((await send({})).max_output_tokens, undefined);
+  const onPayload = async request => { request.max_output_tokens = 500; };
+  assert.equal((await send(body, { onPayload })).max_output_tokens, 500);
+  delete globalThis[state]; // При выгрузке Billion Context флаг WebSocket остаётся в процессе.
+  assert.equal((await send(body)).max_output_tokens, 16);
 });
 
 test('выбор скорости фиксируется при начале запроса', async () => {

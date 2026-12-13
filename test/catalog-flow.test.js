@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { imageProfile, inspectAdapter } from '../adapter-contract.js';
-import { withExperimentalModels, catalogRows, speedProvider } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextActive } from '../catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ async function start(directory, fetch, accountId = 'account') {
   const provider = { getModels: () => [{ id: 'model', reasoning: true }], auth: { oauth: {} } };
   const context = {
     imageProfile, inspectAdapter, AsyncLocalStorage, llmApi: {},
-    withExperimentalModels, catalogRows, speedProvider, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID,
+    withExperimentalModels, catalogRows, speedProvider, billionContextActive, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID,
     AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response, fetch,
     credentialKey: (provider, key) => `${provider}/${key}`,
     openaiCodexProvider: () => provider,

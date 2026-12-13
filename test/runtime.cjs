@@ -104,33 +104,67 @@ async function main() {
   const toggleOn = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: true }) }));
   assert.equal(toggleOn.status, 200);
   assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 1000000);
-  // Перехватываем рукопожатие pi-ai до сети, не записывая заголовки авторизации.
+  // Перехватываем сам кадр response.create: одной проверки заголовка недостаточно.
   const marker = Symbol.for('billion-context.native-ws-intercept');
-  globalThis[marker] = true;
+  const liveState = Symbol.for('billion-context.native-intercept-state');
+  const savedSocket = globalThis.WebSocket;
   const jwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'test' } })).toString('base64url');
   const grant = records.get(credentialKey('chatgpt-codex', 'limits')).payload;
   const saved = grant.access;
   grant.access = `test.${jwt}.test`;
-  const lanes = [];
-  const messages = Array.from({ length: 3834 }, (_, i) => ({ id: String(i), role: 'user', content: [{ type: 'text', text: 'пример '.repeat(240) }] }));
-  for (const purpose of [undefined, 'session-title']) {
+  const tools = Array.from({ length: 121 }, (_, i) => ({ name: `tool_${i}`, description: 'Тест', parameters: { type: 'object', properties: {} } }));
+  // Длинная история после смены провайдера: 24 хода с вызовами и результатами инструментов.
+  const source = { provider: 'previous', model: 'previous-model' };
+  const messages = Array.from({ length: 3834 }, (_, i) => {
+    const id = String(i);
+    if (i % 160 === 0 || i === 3833) return { id, role: 'user', content: [{ type: 'text', text: `Продолжить ${i}` }] };
+    if (i % 160 === 159) return { id, role: 'assistant', source, content: [{ type: 'text', text: 'Готово' }] };
+    if (i % 2) return { id, role: 'assistant', source, content: [{ type: 'tool-call', id: `call_${i}`, name: 'tool_0', arguments: '{}' }] };
+    return { id, role: 'tool', toolCallId: `call_${i - 1}`, content: [{ type: 'text', text: 'пример '.repeat(480) }] };
+  });
+  // Снимает лимит на границе с прокси без обращения в OpenAI и без записи токена авторизации.
+  async function capture({ bili = true, count = messages.length, purpose, maxTokens } = {}) {
+    globalThis[marker] = bili;
+    globalThis[liveState] = bili ? {} : undefined;
     const controller = new AbortController();
-    globalThis.WebSocket = class {
+    let lane, frame;
+    globalThis.WebSocket = class extends EventTarget {
       constructor(_url, init) {
-        lanes.push(new Headers(init.headers).get('x-bili-plugin-agent'));
-        controller.abort();
-        throw new Error('TEST_NO_NETWORK');
+        super();
+        lane = new Headers(init.headers).get('x-bili-plugin-agent');
+        this.readyState = 1;
+        queueMicrotask(() => this.dispatchEvent(new Event('open')));
       }
+      send(data) {
+        frame = JSON.parse(data);
+        controller.abort();
+      }
+      close() { this.readyState = 3; }
     };
-    const options = { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', sessionId: 'test-session', messages, signal: controller.signal, purpose, toolHistory: {} };
+    const options = { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', sessionId: 'test-session', messages: messages.slice(0, count), signal: controller.signal, purpose, maxTokens, tools, toolHistory: {} };
     if (!purpose) markAgentLoopRequest(options);
     const prepared = await adapter.prepareCall(options.provider, options.model, options.signal);
-    const stream = ctx.waterfall(ctx, 'llm/stream', options, () => prepared.stream({ ...options, messages: messages.slice() }));
-    for await (const chunk of stream) if (!lanes.length && chunk.reason?.failure) console.error(chunk.reason.failure.code);
+    const stream = ctx.waterfall(ctx, 'llm/stream', options, () => prepared.stream({ ...options, messages: options.messages.slice() }));
+    for await (const chunk of stream) if (!frame && chunk.reason?.failure) assert.fail(chunk.reason.failure.code);
+    assert.equal(frame?.type, 'response.create');
+    assert.equal(frame.tools?.length ?? 0, 0);
+    assert.equal(frame.input.find(item => item.type === 'additional_tools')?.tools.length, tools.length);
+    return [lane, frame.max_output_tokens];
   }
-  assert.deepEqual(lanes, ['main', null]);
-  delete globalThis[marker];
-  grant.access = saved;
+  try {
+    assert.deepEqual(await capture({ bili: false }), [null, 16]);
+    assert.deepEqual(await capture({ purpose: 'session-title' }), [null, 16]);
+    assert.deepEqual(await capture({ count: 1400 }), ['main', 128000]);
+    assert.deepEqual(await capture(), ['main', 128000]);
+    assert.deepEqual(await capture({ maxTokens: 4096 }), ['main', 4096]);
+    assert.deepEqual(await capture({ maxTokens: 16 }), ['main', 16]);
+    console.log('PASS: Codex response.create, 3834 messages, 121 additional_tools, output 128000, explicit limits and side calls');
+  } finally {
+    delete globalThis[marker];
+    delete globalThis[liveState];
+    globalThis.WebSocket = savedSocket;
+    grant.access = saved;
+  }
   const toggleOff = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: false }) }));
   assert.equal(toggleOff.status, 200);
   assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 272000);
