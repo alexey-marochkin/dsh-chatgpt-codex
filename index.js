@@ -3,6 +3,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { generateImage } from './images.js';
 import { transcribeDictation } from './dictation.js';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
+import { imageProfile, inspectAdapter } from './adapter-contract.js';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { credentialStore, selectModels, beginLogin } from './core.js';
@@ -30,7 +31,6 @@ export async function apply(ctx, config) {
   const configured = () => config.providers.get()[ROUTE] !== undefined;
   ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber));
   ctx.llm.registerConfigurableProviders([{ provider: ROUTE, displayName: TITLE, settingsNs, settingsPath: ['providers', ROUTE], nativeAuth: { env: [], oauth: true } }]);
-  ctx.on('loader/volatile-update', () => updateProfiles());
   // Сохраняем прежний ключ лимитов: этот вход теперь общий для моделей и статистики.
   const credentials = credentialStore(ctx.credentials, credentialKey(ROUTE, 'limits'));
   const provider = openaiCodexProvider();
@@ -102,7 +102,8 @@ export async function apply(ctx, config) {
   let attempt;
   let loading;
 
-  // Собирает профиль для экспортируемого адаптера версии 0.2.2-rc.3.
+  let compatibility;
+  // Проверяет новый снимок до уведомления потребителей о смене каталога.
   function updateProfiles() {
     available = activeCatalog ? selectModels(activeCatalog, known, config.providers.get()[ROUTE]?.extendedContext) : [];
     profiles = new Map([['openai-codex', {
@@ -111,19 +112,21 @@ export async function apply(ctx, config) {
         return diagnostics.rows.find(row => row.id === id)?.tiers.includes(selected) ? selected : 'default';
       }), getModels: () => available, getAllModels: () => available },
       modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, maxRequestImages: 50, imageOffloadCountQuantum: 10,
-      requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576
+      ...imageProfile
     }]]);
+    compatibility = inspectAdapter(inner, available);
     ctx.emit('llm/models-updated', ROUTE);
   }
-  updateProfiles();
-  let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: available.length };
-  journal.write('info', 'connector.started', { configured: configured(), hasCredential: state.status === 'stored' });
+  let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: 0 };
   const inner = new PiAiAdapter({
     profiles: () => profiles, auth: { credentials }, resolveApiKey: async () => undefined,
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, path => ctx.get('fs')?.processPathFromHostPath(path), ref)
   });
+  updateProfiles();
+  state.modelCount = available.length;
+  ctx.on('loader/volatile-update', updateProfiles);
+  journal.write('info', 'connector.started', { configured: configured(), hasCredential: state.status === 'stored' });
 
   // Обновляет список моделей только по ответу OpenAI с текущей подписочной авторизацией.
   async function refreshCatalog() {
@@ -208,13 +211,28 @@ export async function apply(ctx, config) {
     // Удерживает единый снимок каталога между подготовкой и отправкой запроса.
     async prepareCall(_route, model, signal) {
       expireCachedCatalog();
+      const { guard } = compatibility;
       const prepared = await inner.prepareCall('openai-codex', model, signal);
-      return { model: modelInfo(prepared.model), stream: options => prepared.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' }) };
+      return { model: modelInfo(prepared.model), stream: options => {
+        guard(model, options);
+        return prepared.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' });
+      } };
     }
     // Передаёт запрос штатному механизму Responses, включая инструменты и поток ответа.
-    stream(options) { expireCachedCatalog(); return inner.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(options.model), provider: 'openai-codex' }); }
+    stream(options) {
+      expireCachedCatalog();
+      compatibility.guard(options.model, options);
+      return inner.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(options.model), provider: 'openai-codex' });
+    }
+    // При отсутствии оценки стоимости DSH использует свою нейтральную оценку.
+    imageRequestPricing(_route, model) {
+      return typeof inner.imageRequestPricing === 'function' ? inner.imageRequestPricing('openai-codex', model) : undefined;
+    }
     // Использует штатные ограничения обработки изображений.
-    imageRequestTarget(_route, model, image) { return inner.imageRequestTarget('openai-codex', model, image); }
+    imageRequestTarget(_route, model, image) {
+      compatibility.guard(model);
+      return inner.imageRequestTarget('openai-codex', model, image);
+    }
   }
   ctx.llm.registerAdapter([ROUTE], new Connector());
 
@@ -290,6 +308,10 @@ export async function apply(ctx, config) {
   // Обрабатывает только фиксированные операции через проверку владельца в Connection.
   async function handle(action, request) {
     try {
+      if (action === 'compatibility') {
+        expireCachedCatalog();
+        return Response.json(compatibility.report, { headers: { 'Cache-Control': 'no-store' } });
+      }
       if (action === 'quota-reset-warnings') {
         try {
           if (attempt) throw new Error('RESET_BUSY');
@@ -377,13 +399,13 @@ export async function apply(ctx, config) {
         attempt.answer(value);
       }
       expireCachedCatalog();
-      return Response.json({ ...state, catalog: diagnostics, reasoningDefaults: config.providers.get()[ROUTE]?.reasoningDefaults ?? {}, speeds: config.providers.get()[ROUTE]?.speeds ?? {}, extendedContext: config.providers.get()[ROUTE]?.extendedContext ?? {}, hasCredential: Boolean(await credentials.read()), configured: configured() }, { headers: { 'Cache-Control': 'no-store' } });
+      return Response.json({ ...state, compatibility: compatibility.report, catalog: diagnostics, reasoningDefaults: config.providers.get()[ROUTE]?.reasoningDefaults ?? {}, speeds: config.providers.get()[ROUTE]?.speeds ?? {}, extendedContext: config.providers.get()[ROUTE]?.extendedContext ?? {}, hasCredential: Boolean(await credentials.read()), configured: configured() }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (action === 'apply') journal.write('error', 'settings.save.failed', { settingsNs, detail: settingsDiagnostic(error) });
       return Response.json({ ...state, hasCredential: Boolean(await credentials.read()), error: action === 'apply' ? 'SAVE_FAILED' : failure(error), ...(action === 'apply' ? { detail: settingsDiagnostic(error) } : {}) }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
     }
   }
-  for (const action of ['reasoning-default', 'speed', 'extended-context', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
-    ctx.connection.fetch.register({ path: `/api/chatgpt-codex/${action}`, methods: [['status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST'], requestBody: 'buffered', fetch: request => handle(action, request) });
+  for (const action of ['compatibility', 'reasoning-default', 'speed', 'extended-context', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
+    ctx.connection.fetch.register({ path: `/api/chatgpt-codex/${action}`, methods: [['compatibility', 'status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST'], requestBody: 'buffered', fetch: request => handle(action, request) });
   }
 }

@@ -399,6 +399,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       h('span', { 'aria-hidden': true, style: { width: 8, height: 8, borderRadius: '50%', background: signedIn ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-error-primary)' } }), badgeText);
     return h('section', { ref: root, className: 'dsh-chatgpt-codex', 'aria-label': 'ChatGPT - Codex' },
       badgeTarget && createPortal(badge, badgeTarget),
+      state.compatibility && compatibilityBadge(state.compatibility, language),
       h('p', null, t.intro),
       h('p', { role: 'status', 'aria-live': 'polite' }, message),
       actionError && h('p', { role: 'alert' }, actionError.error === 'SAVE_FAILED' ? (language === 'ru' ? 'Вход сохранён, но не удалось применить настройки: ' : 'Signed in, but settings could not be saved: ') + (actionError.detail ?? 'SAVE_FAILED') : t.failed),
@@ -531,11 +532,34 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     });
     const send = async (action, body) => {
       const transport = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis);
-      const response = await transport(`api/chatgpt-codex/${action}`, { method: ['status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      const response = await transport(`api/chatgpt-codex/${action}`, { method: ['compatibility', 'status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const result = await response.json();
       if (!response.ok) throw Object.assign(new Error('CONNECTOR_REQUEST_FAILED'), { result });
       return result;
     };
+    const packageName = '@devos-dsh/dsh-chatgpt-codex';
+    const language = () => (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en';
+    // В списке нет слота для тегов. Оформляем только строку своего пакета, не изменяя React-дерево DSH.
+    ctx.effect(() => {
+      const selector = `li[data-plugin-package="${packageName}"]`;
+      const style = document.createElement('style');
+      document.head.appendChild(style);
+      let active = true, timer;
+      async function refresh() {
+        if (!document.hidden && document.querySelector(selector)) {
+          const report = await send('compatibility').catch(() => null);
+          if (!active) return;
+          const warning = ['limited', 'update'].includes(report?.status);
+          style.textContent = warning ? `${selector}::after { content: "${compatibilityLabel(report, language())}"; color: var(--dsw-alias-state-error-primary); font-size: 12px; }` : '';
+        }
+        timer = setTimeout(refresh, 4000);
+      }
+      refresh();
+      return () => { active = false; clearTimeout(timer); style.remove(); };
+    });
+    ctx.slots.inject('plugins.detail.badge', () => ctx.slots.register({
+      name: 'plugins.detail.badge', id: 'chatgpt-codex-compatibility'
+    }, ({ subject }) => subject.kind === 'bundle' && subject.pkg.name === packageName ? h(Compatibility, { send, language: language() }) : null));
     ctx.slots.inject('settings.models.provider-card', () => ctx.slots.register({
       name: 'settings.models.provider-card', id: 'chatgpt-codex', key: 'chatgpt-codex',
       inject: () => ({ send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
@@ -548,6 +572,38 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       name: 'conversation.composer.dock', id: 'chatgpt-codex-quota', order: 2,
       inject: sessionId => ({ directory: scope.modelDirectories.directoryFor(sessionId).store, send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
     }, QuotaDock)));
+  }
+  // Тексты статусов не зависят от номера сборки DSH.
+  function compatibilityLabel(report, language) {
+    const ru = language === 'ru';
+    switch (report?.status) {
+      case 'compatible': return ru ? 'API DSH совместим' : 'DSH API compatible';
+      case 'update': return ru ? 'Требует обновления' : 'Update required';
+      case 'limited': return ru ? 'Ограниченная функциональность' : 'Limited functionality';
+      default: return ru ? 'Ожидает проверки API' : 'API check pending';
+    }
+  }
+  // Выводим только названия нарушенных контрактов, без сведений об аккаунте.
+  function compatibilityBadge(report, language) {
+    const issues = [...(report?.failed ?? []), ...(report?.limited ?? [])];
+    return h('span', { role: 'status', style: { fontSize: 13, color: issues.length ? 'var(--dsw-alias-state-error-primary)' : 'inherit' } },
+      compatibilityLabel(report, language), issues.length ? ` · ${issues.join(', ')}` : '');
+  }
+  // Обновляет отчёт только пока открыты подробности Codex.
+  function Compatibility({ send, language }) {
+    const [report, setReport] = React.useState(null);
+    React.useEffect(() => {
+      let active = true, timer;
+      async function refresh() {
+        const next = await send('compatibility').catch(() => null);
+        if (!active) return;
+        setReport(next);
+        timer = setTimeout(refresh, 5000);
+      }
+      refresh();
+      return () => { active = false; clearTimeout(timer); };
+    }, [send]);
+    return compatibilityBadge(report, language);
   }
   return { apply, inject: ['slots', 'connection'] };
 } });

@@ -1,7 +1,7 @@
 {
   "name": "@devos-dsh/dsh-chatgpt-codex",
   "icon": "./icon.svg",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "ChatGPT - Codex: подключение подписки ChatGPT в DSH",
   "type": "module",
   "license": "MIT",
@@ -24,18 +24,23 @@
     "developer-os"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.3 <0.4.0-0"
+    "dsh": ">=0.2.2-rc.3"
   },
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "icon.svg",
+    "locale/*.json",
     "index.js",
+    "compat.js",
+    "adapter-contract.js",
     "images.js",
     "dictation.js",
     "core.js",

@@ -73,6 +73,8 @@ async function main() {
   assert.deepEqual(await adapter.listModels(), []);
   const refreshed = await routes.get('/api/chatgpt-codex/refresh').fetch(new Request('http://localhost/api/chatgpt-codex/refresh', { method: 'POST' }));
   assert.equal(refreshed.status, 200);
+  const check = await routes.get('/api/chatgpt-codex/compatibility').fetch(new Request('http://localhost/api/chatgpt-codex/compatibility'));
+  assert.deepEqual(await check.json(), { status: 'compatible', failed: [], limited: [], pending: [] });
   assert.deepEqual(configured, {});
   const requestApply = () => routes.get('/api/chatgpt-codex/apply').fetch(new Request('http://localhost/api/chatgpt-codex/apply', { method: 'POST' }));
   const refused = await requestApply();
@@ -88,6 +90,11 @@ async function main() {
   assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.3-astra'));
   assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.9-future'));
   assert(!models.some(model => model.id === 'gpt-5.3-codex-spark'));
+  for (const { id } of models) {
+    const target = adapter.imageRequestTarget('chatgpt-codex', id, { width: 800, height: 600, bytes: 102400 });
+    assert.equal(target.maxImageBytes, 786432);
+    assert.equal(target.imageTargetBytes, 786432);
+  }
   const info = await adapter.resolveModel('chatgpt-codex', 'gpt-6.1-sol');
   assert.equal(info.provider, 'chatgpt-codex');
   const astraInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');

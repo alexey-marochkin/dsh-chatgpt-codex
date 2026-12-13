@@ -1,3 +1,4 @@
+import { imageProfile, inspectAdapter } from '../adapter-contract.js';
 import { withExperimentalModels, catalogRows, speedProvider } from '../catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,6 +22,7 @@ async function start(directory, fetch, accountId = 'account') {
   const routes = new Map();
   const provider = { getModels: () => [{ id: 'model', reasoning: true }], auth: { oauth: {} } };
   const context = {
+    imageProfile, inspectAdapter,
     withExperimentalModels, catalogRows, speedProvider, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID,
     AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response, fetch,
     credentialKey: (provider, key) => `${provider}/${key}`,

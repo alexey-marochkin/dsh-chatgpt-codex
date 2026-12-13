@@ -22,7 +22,7 @@ function renderCard(status, hasCredential, extra = {}) {
     } } }
   });
   plugin.apply({ effect() {}, inject() {}, slots: {
-    inject(name, callback) { assert.equal(name, 'settings.models.provider-card'); callback(); },
+    inject(name, callback) { if (name === 'settings.models.provider-card') callback(); },
     register(options, panel) { registration = options; component = panel; }
   } });
   const tree = component({ send() {}, language: 'ru', configured: true });
@@ -33,6 +33,12 @@ test('карточка регистрируется в выборе постав
   const { registration } = renderCard('signed-out');
   assert.equal(registration.name, 'settings.models.provider-card');
   assert.equal(registration.key, 'chatgpt-codex');
+});
+
+test('карточка показывает нарушенный контракт независимо от авторизации', () => {
+  const { rendered } = renderCard('connected', true, { compatibility: { status: 'update', failed: ['imageRequestTarget'] } });
+  assert.match(rendered, /Требует обновления/);
+  assert.match(rendered, /imageRequestTarget/);
 });
 
 test('кнопка авторизации переключается между входом, выходом и отменой', () => {
