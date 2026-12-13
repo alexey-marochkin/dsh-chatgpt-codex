@@ -1,4 +1,6 @@
 import { LlmAdapter, createUserMessage, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm';
+import * as llmApi from '@deepseek-ai/dsh-llm';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { generateImage } from './images.js';
 import { transcribeDictation } from './dictation.js';
@@ -28,6 +30,39 @@ export async function apply(ctx, config) {
   const journal = createJournal(ctx.logger, ctx.get('dshHomePath')?.('logs', 'dsh.log'));
   ctx.on('dispose', () => journal.flush());
   const settingsNs = ctx.fiber?.entry?.options.id ?? ROUTE;
+  // После проекции файлов и смены провайдера DSH копирует запрос и теряет метку WeakSet.
+  // Сопоставляем копию по сигналу шага, сессии и снимку инструментов, не сохраняя сообщения.
+  const loopCalls = new WeakMap();
+  ctx.on('llm/stream', (request, next) => {
+    if (request.provider === ROUTE && request.sessionId && request.signal && !request.purpose && llmApi.isAgentLoopRequest?.(request)) {
+      loopCalls.set(request.signal, { id: request.sessionId, history: request.toolHistory });
+    }
+    return next();
+  });
+
+  // Заголовок принадлежит локальному прокси. Название чата, сжатие и фоновые вызовы не помечаем.
+  function routeCall(options, model, dispatch) {
+    const call = loopCalls.get(options.signal);
+    const main = !options.purpose && (llmApi.isAgentLoopRequest?.(options) ||
+      (call && call.id === options.sessionId && call.history === options.toolHistory));
+    const routed = { ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' };
+    if (main && options.sessionId && globalThis[Symbol.for('billion-context.native-ws-intercept')] === true) {
+      return mainStream(routed, dispatch);
+    }
+    return dispatch(routed);
+  }
+  const mainCalls = new AsyncLocalStorage();
+  // Адаптер готовит заголовки при первом чтении потока, а не при создании итератора.
+  async function* mainStream(options, dispatch) {
+    const iterator = dispatch(options)[Symbol.asyncIterator]();
+    try {
+      while (true) {
+        const item = await mainCalls.run(options.sessionId, () => iterator.next());
+        if (item.done) return;
+        yield item.value;
+      }
+    } finally { await iterator.return?.(); }
+  }
   const configured = () => config.providers.get()[ROUTE] !== undefined;
   ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber));
   ctx.llm.registerConfigurableProviders([{ provider: ROUTE, displayName: TITLE, settingsNs, settingsPath: ['providers', ROUTE], nativeAuth: { env: [], oauth: true } }]);
@@ -120,6 +155,12 @@ export async function apply(ctx, config) {
   let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: 0 };
   const inner = new PiAiAdapter({
     profiles: () => profiles, auth: { credentials }, resolveApiKey: async () => undefined,
+    prepareHeaders(request, headers) {
+      if (request.sessionId && !request.purpose && mainCalls.getStore() === request.sessionId) {
+        headers.set('x-bili-plugin-agent', 'main');
+      }
+      return headers;
+    },
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, path => ctx.get('fs')?.processPathFromHostPath(path), ref)
   });
@@ -215,14 +256,14 @@ export async function apply(ctx, config) {
       const prepared = await inner.prepareCall('openai-codex', model, signal);
       return { model: modelInfo(prepared.model), stream: options => {
         guard(model, options);
-        return prepared.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' });
+        return routeCall(options, model, request => prepared.stream(request));
       } };
     }
     // Передаёт запрос штатному механизму Responses, включая инструменты и поток ответа.
     stream(options) {
       expireCachedCatalog();
       compatibility.guard(options.model, options);
-      return inner.stream({ ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(options.model), provider: 'openai-codex' });
+      return routeCall(options, options.model, request => inner.stream(request));
     }
     // При отсутствии оценки стоимости DSH использует свою нейтральную оценку.
     imageRequestPricing(_route, model) {

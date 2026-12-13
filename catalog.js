@@ -108,7 +108,11 @@ export function catalogRows(catalog, known) {
 export function speedProvider(provider, resolveSpeed) {
   return { ...provider, streamSimple(model, context, options) {
     const tier = resolveSpeed(model.id);
-    return provider.streamSimple(model, context, { ...options, onPayload: async (body, requestModel) => {
+    // pi-ai кеширует WebSocket по аккаунту и сессии, не учитывая назначение запроса.
+    // Вспомогательный вызов не должен занимать или наследовать сокет основного хода.
+    const isolated = globalThis[Symbol.for('billion-context.native-ws-intercept')] === true &&
+      options?.headers?.['x-bili-plugin-agent'] !== 'main';
+    return provider.streamSimple(model, context, { ...options, ...(isolated ? { cacheRetention: 'none' } : {}), onPayload: async (body, requestModel) => {
       const payload = await options?.onPayload?.(body, requestModel) ?? body;
       return { ...payload, service_tier: tier };
     } });

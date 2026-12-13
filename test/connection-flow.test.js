@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { imageProfile, inspectAdapter } from '../adapter-contract.js';
 import { withExperimentalModels, catalogRows, speedProvider } from '../catalog.js';
 import test from 'node:test';
@@ -17,7 +18,7 @@ async function setup(savedLimits = false) {
   const quota = { async reset() { resets++; }, async dispose() {} };
   const provider = { getModels: () => [], auth: { oauth: { login: () => { logins++; return new Promise((resolve, fail) => { finish = resolve; reject = fail; }); } } } };
   const context = {
-    imageProfile, inspectAdapter,
+    imageProfile, inspectAdapter, AsyncLocalStorage, llmApi: {},
     withExperimentalModels, catalogRows, speedProvider, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID, AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response,
     credentialKey: (provider, key) => `${provider}/${key}`,
     openaiCodexProvider: () => provider, createQuota: async () => quota, createResets: () => ({ cancel: async () => {} }),

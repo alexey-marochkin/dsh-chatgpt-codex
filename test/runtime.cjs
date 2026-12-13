@@ -14,6 +14,7 @@ registerHooks({ resolve(specifier, context, next) {
 // Проверяет настоящий адаптер DSH на синтетическом OAuth и подменённом HTTP без чтения личных токенов.
 async function main() {
   const { Context } = await import('@deepseek-ai/cordis');
+  const { markAgentLoopRequest } = await import('@deepseek-ai/dsh-llm');
 
   const { credentialKey } = await import('@deepseek-ai/dsh-credentials');
   const ctx = new Context();
@@ -103,6 +104,33 @@ async function main() {
   const toggleOn = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: true }) }));
   assert.equal(toggleOn.status, 200);
   assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 1000000);
+  // Перехватываем рукопожатие pi-ai до сети, не записывая заголовки авторизации.
+  const marker = Symbol.for('billion-context.native-ws-intercept');
+  globalThis[marker] = true;
+  const jwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'test' } })).toString('base64url');
+  const grant = records.get(credentialKey('chatgpt-codex', 'limits')).payload;
+  const saved = grant.access;
+  grant.access = `test.${jwt}.test`;
+  const lanes = [];
+  const messages = Array.from({ length: 3834 }, (_, i) => ({ id: String(i), role: 'user', content: [{ type: 'text', text: 'пример '.repeat(240) }] }));
+  for (const purpose of [undefined, 'session-title']) {
+    const controller = new AbortController();
+    globalThis.WebSocket = class {
+      constructor(_url, init) {
+        lanes.push(new Headers(init.headers).get('x-bili-plugin-agent'));
+        controller.abort();
+        throw new Error('TEST_NO_NETWORK');
+      }
+    };
+    const options = { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', sessionId: 'test-session', messages, signal: controller.signal, purpose, toolHistory: {} };
+    if (!purpose) markAgentLoopRequest(options);
+    const prepared = await adapter.prepareCall(options.provider, options.model, options.signal);
+    const stream = ctx.waterfall(ctx, 'llm/stream', options, () => prepared.stream({ ...options, messages: messages.slice() }));
+    for await (const chunk of stream) if (!lanes.length && chunk.reason?.failure) console.error(chunk.reason.failure.code);
+  }
+  assert.deepEqual(lanes, ['main', null]);
+  delete globalThis[marker];
+  grant.access = saved;
   const toggleOff = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: false }) }));
   assert.equal(toggleOff.status, 200);
   assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 272000);

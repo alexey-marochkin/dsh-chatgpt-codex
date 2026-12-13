@@ -58,6 +58,17 @@ test('скорость доходит до payload, сохраняет обра�
   assert.deepEqual(await options.onPayload({model:'m'}), {model:'m',tools:['tool'],service_tier:'priority'});
 });
 
+test('при активном billion-context служебные вызовы не используют WebSocket чата', t => {
+  const flag = Symbol.for('billion-context.native-ws-intercept');
+  t.after(() => { delete globalThis[flag]; });
+  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'default');
+  const call = headers => provider.streamSimple({ id: 'm' }, {}, { sessionId: 's', headers, cacheRetention: 'short' });
+  assert.equal(call({}).cacheRetention, 'short');
+  globalThis[flag] = true;
+  assert.equal(call({}).cacheRetention, 'none');
+  assert.equal(call({ 'x-bili-plugin-agent': 'main' }).cacheRetention, 'short');
+});
+
 test('выбор скорости фиксируется при начале запроса', async () => {
   let speed = 'ultrafast';
   let options;
