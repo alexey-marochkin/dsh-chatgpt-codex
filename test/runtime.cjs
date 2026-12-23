@@ -91,6 +91,21 @@ async function main() {
   assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.3-astra'));
   assert(models.some(model => model.provider === 'chatgpt-codex' && model.id === 'gpt-6.9-future'));
   assert(!models.some(model => model.id === 'gpt-5.3-codex-spark'));
+  // Скрытие меняет только список выбора, а не разрешение явного идентификатора адаптером.
+  const visibility = routes.get('/api/chatgpt-codex/model-visibility');
+  assert.deepEqual(visibility.methods, ['POST']);
+  const showSol = enabled => visibility.fetch(new Request('http://localhost/api/chatgpt-codex/model-visibility', {
+    method: 'POST', body: JSON.stringify({ model: 'gpt-6.1-sol', enabled })
+  }));
+  const updates = [];
+  ctx.on('llm/models-updated', provider => updates.push(provider));
+  assert.equal((await showSol(false)).status, 200);
+  assert.deepEqual(updates, ['chatgpt-codex']);
+  assert.equal(plugin.Config({ providers: configured }).providers.get()['chatgpt-codex'].modelVisibility['gpt-6.1-sol'], false);
+  assert.deepEqual(await adapter.listModels(), models.filter(model => model.id !== 'gpt-6.1-sol'));
+  assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.1-sol')).id, 'gpt-6.1-sol');
+  assert.equal((await showSol(true)).status, 200);
+  assert.deepEqual(await adapter.listModels(), models);
   for (const { id } of models) {
     const target = adapter.imageRequestTarget('chatgpt-codex', id, { width: 800, height: 600, bytes: 102400 });
     assert.equal(target.maxImageBytes, 786432);

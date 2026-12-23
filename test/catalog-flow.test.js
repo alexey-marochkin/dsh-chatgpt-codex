@@ -16,10 +16,10 @@ import { createResetWarnings } from '../reset-warnings.js';
 const catalog = { models: [{ slug: 'model', visibility: 'list', display_name: 'Model' }] };
 
 // Запускает реальный коннектор с временным диском и подменёнными сетью, DSH и авторизацией.
-async function start(directory, fetch, accountId = 'account') {
+async function start(directory, fetch, accountId = 'account', modelVisibility = {}) {
   let grant = accountId ? { accountId, access: 'test-token' } : undefined;
   let adapter;
-  const configuration = { 'chatgpt-codex': { speeds: {}, reasoningDefaults: {}, extendedContext: {} } };
+  const configuration = { 'chatgpt-codex': { speeds: {}, reasoningDefaults: {}, extendedContext: {}, modelVisibility } };
   const routes = new Map();
   const provider = { getModels: () => [{ id: 'model', reasoning: true }], auth: { oauth: {} } };
   const context = {
@@ -138,6 +138,41 @@ test('новая чат-модель автоматически доступна
   assert.equal((await restarted.adapter.listModels()).find(item => item.id === 'new-model').contextWindow, 400000);
   state = await (await restarted.call('logout')).json();
   assert.deepEqual(state.catalog.rows, []);
+});
+
+test('видимость переживает обновление и перезапуск, не удаляя строки каталога и режимы', async t => {
+  const dir = await directory(t);
+  const models = [{ ...catalog.models[0], service_tiers: [{ id: 'priority' }] }];
+  const app = await start(dir, async () => Response.json({ models }));
+  await app.call('refresh');
+  await app.call('speed', { model: 'model', tier: 'priority' });
+  const hidden = await (await app.call('model-visibility', { model: 'model', enabled: false })).json();
+  assert.equal(hidden.modelCount, 0);
+  assert.equal(hidden.catalog.rows[0].id, 'model');
+  assert.equal(hidden.speeds.model, 'priority');
+  assert.equal(hidden.modelVisibility.model, false);
+  assert.equal((await app.adapter.listModels()).length, 0);
+  models.push({ slug: 'new-model', visibility: 'list' });
+  await app.call('refresh');
+  assert.deepEqual(Array.from(await app.adapter.listModels(), item => item.id), ['new-model']);
+  const restarted = await start(dir, async () => new Response('', { status: 503 }), 'account', hidden.modelVisibility);
+  assert.deepEqual(Array.from(await restarted.adapter.listModels(), item => item.id), ['new-model']);
+  await restarted.call('refresh');
+  const shown = await (await restarted.call('model-visibility', { model: 'model', enabled: true })).json();
+  assert.equal(shown.catalog.source, 'cache');
+  assert.equal(shown.modelCount, 2);
+  assert.deepEqual(Array.from(await restarted.adapter.listModels(), item => item.id), ['model', 'new-model']);
+});
+
+test('видимость меняется только для поддерживаемой модели и логического значения', async t => {
+  const app = await start(await directory(t), async () => Response.json({ models: [
+    ...catalog.models, { slug: 'audio', visibility: 'list', input_modalities: ['audio'] }
+  ] }));
+  await app.call('refresh');
+  for (const [model, enabled] of [['unknown', false], ['audio', false], ['model', 'false']]) {
+    assert.equal((await app.call('model-visibility', { model, enabled })).status, 400);
+  }
+  assert.deepEqual((await (await app.call('status')).json()).modelVisibility, {});
 });
 
 test('настройка скорости принимает только режим доступной поддерживаемой модели', async t => {

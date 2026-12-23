@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 // Монтирует регистрацию карточки с управляемым состоянием, не обращаясь к аккаунту пользователя.
-function renderCard(status, hasCredential, extra = {}) {
+function renderCard(status, hasCredential, extra = {}, send = () => {}, language = 'ru') {
   let plugin;
   let registration;
   let component;
@@ -25,7 +25,7 @@ function renderCard(status, hasCredential, extra = {}) {
     inject(name, callback) { if (name === 'settings.models.provider-card') callback(); },
     register(options, panel) { registration = options; component = panel; }
   } });
-  const tree = component({ send() {}, language: 'ru', configured: true });
+  const tree = component({ send, language, configured: true });
   return { registration, tree, rendered: JSON.stringify(tree) };
 }
 
@@ -205,6 +205,29 @@ test('полоски подробной панели используют пор
   }
 });
 
+
+test('флажки списка чата скрывают и возвращают модель, не предлагая неподдерживаемые', async () => {
+  const calls = [];
+  const send = async (action, { model, enabled }) => calls.push([action, model, enabled]);
+  const catalog = { rows: [{ id: 'model', supported: true, tiers: [] }, { id: 'audio', supported: false }] };
+  for (const visible of [true, false]) {
+    const { tree } = renderCard('connected', true, { catalog, configured: true, modelVisibility: visible ? {} : { model: false } }, send);
+    const inputs = [];
+    JSON.stringify(tree, (_, node) => {
+      if (node?.type === 'input' && node.props.type === 'checkbox') inputs.push(node.props);
+      return node;
+    });
+    assert.equal(inputs.length, 1);
+    assert.match(inputs[0]['aria-label'], /Показывать в чате.*model/);
+    assert.equal(inputs[0].checked, visible);
+    assert.equal(inputs[0].disabled, false);
+    await inputs[0].onChange({ target: { checked: !visible } });
+  }
+  assert.deepEqual(calls, [['model-visibility', 'model', false], ['model-visibility', 'model', true]]);
+  const { rendered } = renderCard('connected', true, { catalog, configured: false }, send, 'en');
+  assert.match(rendered, /Show in chat.*model/);
+  assert.match(rendered, /"type":"checkbox"[^}]*"disabled":true/);
+});
 
 test('панель показывает ошибку каталога, неизвестные модели, доступные скорости и переключатель 1M', () => {
   const { rendered } = renderCard('connected', true, { configured:true, speeds:{model:'ultrafast'}, extendedContext:{'gpt-6.3-astra':true}, catalog:{source:'cache',fetchedAt:1000,error:'CATALOG_HTTP_503',rows:[{id:'model',supported:true,tiers:['default','priority']},{id:'gpt-6.3-astra',supported:true,extendedContext:true,tiers:['default','priority']},{id:'new-model',supported:false,tiers:['default']}]}});

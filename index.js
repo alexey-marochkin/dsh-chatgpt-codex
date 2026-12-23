@@ -21,7 +21,7 @@ import { withExperimentalModels, catalogRows, speedProvider, billionContextActiv
 
 export const name = 'chatgpt-codex';
 export const inject = ['llm', 'credentials', 'connection', 'settings'];
-export const Config = z.object({ providers: z.dict(z.object({ speeds: z.dict(z.string()).default({}), reasoningDefaults: z.dict(z.string()).default({}), extendedContext: z.dict(z.boolean()).default({}) })).default({}).volatile() });
+export const Config = z.object({ providers: z.dict(z.object({ speeds: z.dict(z.string()).default({}), reasoningDefaults: z.dict(z.string()).default({}), extendedContext: z.dict(z.boolean()).default({}), modelVisibility: z.dict(z.boolean()).default({}) })).default({}).volatile() });
 const ROUTE = 'chatgpt-codex';
 const TITLE = 'ChatGPT - Codex';
 
@@ -230,6 +230,12 @@ export async function apply(ctx, config) {
     return info;
   }
 
+  // Фильтруем только список выбора: полный каталог нужен для настроек и запросов по явному ID.
+  function visibleModels(models) {
+    const visibility = config.providers.get()[ROUTE]?.modelVisibility;
+    return models.filter(model => visibility?.[model.id] !== false);
+  }
+
   // Переводит имя коннектора DSH в openai-codex только на границе готового адаптера.
   class Connector extends LlmAdapter {
     // Возвращает понятное имя в селекторе провайдеров.
@@ -245,7 +251,7 @@ export async function apply(ctx, config) {
         });
         if (!cachedCatalog || !available.length) await refresh;
       }
-      return (await inner.listModels('openai-codex')).map(model => ({ ...model, provider: ROUTE }));
+      return visibleModels(await inner.listModels('openai-codex')).map(model => ({ ...model, provider: ROUTE }));
     }
     // Сохраняет метаданные модели от исходного адаптера.
     async resolveModel(_route, model, signal) { expireCachedCatalog(); return modelInfo(await inner.resolveModel('openai-codex', model, signal)); }
@@ -394,6 +400,15 @@ export async function apply(ctx, config) {
         if (!configured() || !row || !(action === 'speed' ? row.tiers.includes(tier) : tier === 'default' || row.efforts.includes(tier))) throw new Error('INVALID_SPEED');
         await ctx.settings.mutate(settingsNs, [{ op: 'set', path: ['providers', ROUTE, action === 'speed' ? 'speeds' : 'reasoningDefaults', model], value: tier }]);
       }
+      if (action === 'model-visibility') {
+        const body = await request.text();
+        if (body.length > 1024) throw new Error('INVALID_VISIBILITY');
+        const { model, enabled } = JSON.parse(body);
+        expireCachedCatalog();
+        if (!configured() || typeof enabled !== 'boolean' || !available.some(item => item.id === model)) throw new Error('INVALID_VISIBILITY');
+        await ctx.settings.mutate(settingsNs, [{ op: 'set', path: ['providers', ROUTE, 'modelVisibility', model], value: enabled }]);
+        ctx.emit('llm/models-updated', ROUTE);
+      }
       if (action === 'extended-context') {
         const body = await request.text();
         if (body.length > 1024) throw new Error('INVALID_CONTEXT');
@@ -440,13 +455,20 @@ export async function apply(ctx, config) {
         attempt.answer(value);
       }
       expireCachedCatalog();
-      return Response.json({ ...state, compatibility: compatibility.report, catalog: diagnostics, reasoningDefaults: config.providers.get()[ROUTE]?.reasoningDefaults ?? {}, speeds: config.providers.get()[ROUTE]?.speeds ?? {}, extendedContext: config.providers.get()[ROUTE]?.extendedContext ?? {}, hasCredential: Boolean(await credentials.read()), configured: configured() }, { headers: { 'Cache-Control': 'no-store' } });
+      const settings = config.providers.get()[ROUTE];
+      return Response.json({
+        ...state, modelCount: visibleModels(available).length, compatibility: compatibility.report, catalog: diagnostics,
+        modelVisibility: settings?.modelVisibility ?? {}, reasoningDefaults: settings?.reasoningDefaults ?? {},
+        speeds: settings?.speeds ?? {}, extendedContext: settings?.extendedContext ?? {},
+        hasCredential: Boolean(await credentials.read()), configured: configured()
+      }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
+      if (action === 'model-visibility') return Response.json({ error: 'VISIBILITY_FAILED' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
       if (action === 'apply') journal.write('error', 'settings.save.failed', { settingsNs, detail: settingsDiagnostic(error) });
       return Response.json({ ...state, hasCredential: Boolean(await credentials.read()), error: action === 'apply' ? 'SAVE_FAILED' : failure(error), ...(action === 'apply' ? { detail: settingsDiagnostic(error) } : {}) }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
     }
   }
-  for (const action of ['compatibility', 'reasoning-default', 'speed', 'extended-context', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
+  for (const action of ['compatibility', 'reasoning-default', 'speed', 'extended-context', 'model-visibility', 'status', 'login', 'cancel', 'logout', 'refresh', 'apply', 'answer', 'quota', 'quota-refresh', 'quota-resets', 'quota-reset-history', 'quota-reset-use', 'quota-reset-warnings']) {
     ctx.connection.fetch.register({ path: `/api/chatgpt-codex/${action}`, methods: [['compatibility', 'status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST'], requestBody: 'buffered', fetch: request => handle(action, request) });
   }
 }

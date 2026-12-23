@@ -3,6 +3,21 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
   const { createPortal } = require('react-dom');
   const { Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
   const h = React.createElement;
+  const visibilityNs = 'devos.chatgpt-codex.visibility';
+  const visibilityLabels = {
+    ru: {
+      show: 'Показывать в чате',
+      hint: 'Снимите флажок, чтобы убрать модель из списка во всех чатах. Изменения сохраняются сразу. Скрытие не меняет модель по умолчанию и выбор в существующих чатах.',
+      setup: 'Сначала нажмите «Применить» в карточке поставщика, затем снова откройте каталог.',
+      failed: 'Не удалось сохранить видимость модели. Повторите попытку.'
+    },
+    en: {
+      show: 'Show in chat',
+      hint: 'Uncheck a model to hide it from the list in all chats. Changes are saved immediately. Hiding a model does not change the default model or the selection in existing chats.',
+      setup: 'Click Apply on the provider card first, then reopen the catalog.',
+      failed: 'Could not save model visibility. Try again.'
+    }
+  };
   // Выбирает цвет остатка для дуги и полосок; неизвестное значение не окрашивается.
   function quotaColor(percent) { return Number.isFinite(percent) && percent < 20 ? 'dsh-quota-low' : Number.isFinite(percent) && percent < 30 ? 'dsh-quota-warning' : ''; }
   const labels = {
@@ -339,7 +354,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
   }
 
   // Показывает состояние подписки и действия; секреты никогда не запрашиваются у Host.
-  function Panel({ send, language, configured }) {
+  function Panel({ send, language, t: text = key => (visibilityLabels[language] ?? visibilityLabels.en)[key] }) {
     const t = labels[language] ?? labels.en;
     const [state, setState] = React.useState({ status: 'loading' });
     const [busy, setBusy] = React.useState(false);
@@ -355,17 +370,20 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       setBadgeTarget(root.current?.closest('li.jrmgQW_rowCard')?.querySelector('.jrmgQW_rowIdentity') ?? null);
       setFooterTarget(root.current?.closest('.jrmgQW_addPanel, .jrmgQW_rowCard')?.querySelector(':scope > .jrmgQW_editor .jrmgQW_editorActions') ?? null);
     });
+    // Поздний ответ опроса не должен возвращать флажки к состоянию до сохранения.
     React.useEffect(() => {
-      let alive = true;
+      if (busy) return;
+      const controller = new AbortController();
+      const { signal } = controller;
       let timer;
       const poll = async () => {
-        try { const next = await send('status'); if (alive) setState(next); }
-        catch { if (alive) setState({ status: 'error' }); }
-        if (alive) timer = setTimeout(poll, 1500);
+        try { const next = await send('status', undefined, signal); if (!signal.aborted) setState(next); }
+        catch { if (!signal.aborted) setState({ status: 'error' }); }
+        if (!signal.aborted) timer = setTimeout(poll, 1500);
       };
       poll();
-      return () => { alive = false; clearTimeout(timer); };
-    }, [send]);
+      return () => { controller.abort(); clearTimeout(timer); };
+    }, [send, busy]);
 
     // Открывает системный браузер один раз после получения OAuth-адреса, только по нажатию входа здесь.
     React.useEffect(() => {
@@ -385,7 +403,10 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         setState(next);
         if (action === 'answer') setValue('');
         if (action === 'apply') footerTarget?.querySelector('.jrmgQW_secondaryButton')?.click();
-      } catch (error) { browserRequested.current = false; setActionError(error.result ?? { error: 'REQUEST_FAILED' }); }
+      } catch (error) {
+        browserRequested.current = false;
+        setActionError(action === 'model-visibility' ? { visibilityModel: payload.model } : error.result ?? { error: 'REQUEST_FAILED' });
+      }
       finally { setBusy(false); }
     }
     const pending = state.status === 'signing-in';
@@ -402,20 +423,28 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       state.compatibility && compatibilityBadge(state.compatibility, language),
       h('p', null, t.intro),
       h('p', { role: 'status', 'aria-live': 'polite' }, message),
-      actionError && h('p', { role: 'alert' }, actionError.error === 'SAVE_FAILED' ? (language === 'ru' ? 'Вход сохранён, но не удалось применить настройки: ' : 'Signed in, but settings could not be saved: ') + (actionError.detail ?? 'SAVE_FAILED') : t.failed),
+      actionError && h('p', { role: 'alert' }, actionError.visibilityModel ? `${actionError.visibilityModel}: ${text('failed')}` : actionError.error === 'SAVE_FAILED' ? (language === 'ru' ? 'Вход сохранён, но не удалось применить настройки: ' : 'Signed in, but settings could not be saved: ') + (actionError.detail ?? 'SAVE_FAILED') : t.failed),
       h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, pending ? button('cancel', t.cancel) : hasCredential ? button('logout', t.logout) : button('login', t.login, state.status === 'loading'), !pending && hasCredential && button('refresh', t.refresh)),
       hasCredential && state.catalog && h('button', { type: 'button', style: { margin: '12px 0' }, 'aria-haspopup': 'dialog', onClick: () => setCatalogOpen(true) }, language === 'ru' ? 'Каталог и режимы моделей' : 'Model catalog and modes'),
       hasCredential && state.catalog && h(SettingsDialog, { open: catalogOpen, title: language === 'ru' ? 'Каталог и режимы моделей' : 'Model catalog and modes', language, onClose: () => setCatalogOpen(false) },
         button('refresh', t.refresh, pending),
-        actionError && h('p', { role: 'alert' }, t.failed),
+        actionError && !actionError.visibilityModel && h('p', { role: 'alert' }, t.failed),
         h('p', null, (language === 'ru' ? 'Источник: ' : 'Source: ') + ({ network: language === 'ru' ? 'сервер' : 'server', cache: language === 'ru' ? 'кэш' : 'cache', expired: language === 'ru' ? 'кэш истёк' : 'expired cache', none: '—' }[state.catalog.source] ?? '—') + (state.catalog.fetchedAt ? ' · ' + new Date(state.catalog.fetchedAt).toLocaleString(language) : '')),
         state.catalog.error && h('p', { role: 'status' }, (language === 'ru' ? 'Ошибка обновления: ' : 'Refresh error: ') + state.catalog.error),
         h('p', null, language === 'ru' ? 'Уровень рассуждения по умолчанию применяется, когда в чате выбран вариант «По умолчанию». Явный выбор в чате важнее. Молния — отдельное ускорение, 1M — расширенное окно контекста до 1 млн токенов (оба режима могут быстрее расходовать квоту).' : 'The default reasoning level applies when the chat uses Default. Explicit chat choices take precedence. Lightning toggles acceleration and 1M enables the 1M-token context window (both may use quota faster).'),
-        h('table', { style: { width: '100%', textAlign: 'left' } },
-          h('thead', null, h('tr', null, h('th', null, language === 'ru' ? 'Модель' : 'Model'), h('th', null, language === 'ru' ? 'Рассуждение по умолчанию / режимы' : 'Default reasoning / modes'))),
+        h('p', null, text(state.configured ? 'hint' : 'setup')),
+        h('table', { style: { width: '100%', textAlign: 'left' }, 'aria-busy': busy },
+          h('thead', null, h('tr', null, h('th', { scope: 'col' }, text('show')), h('th', { scope: 'col' }, language === 'ru' ? 'Рассуждение по умолчанию / режимы' : 'Default reasoning / modes'))),
           h('tbody', null, state.catalog.rows.map(row => h('tr', { key: row.id },
-            h('td', { style: { overflowWrap: 'anywhere' } }, row.id, row.experimental && h(ExperimentalHint, { model: row.id, language })),
-            h('td', null, row.supported ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+            h('td', { style: { overflowWrap: 'anywhere' } },
+              row.supported ? h('label', { className: 'dsh-codex-visibility' },
+                h('input', { type: 'checkbox', 'aria-label': `${text('show')}: ${row.id}`,
+                  checked: state.modelVisibility?.[row.id] !== false, disabled: pending || !state.configured,
+                  'aria-disabled': busy || pending || !state.configured,
+                  onChange: event => !busy && act('model-visibility', { model: row.id, enabled: event.target.checked }) }), row.id) : row.id,
+              row.experimental && h(ExperimentalHint, { model: row.id, language }),
+              actionError?.visibilityModel === row.id && h('div', { role: 'alert' }, text('failed'))),
+            h('td', null, row.supported ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 } },
               h('select', { 'aria-label': (language === 'ru' ? 'Рассуждение по умолчанию ' : 'Default reasoning ') + row.id, disabled: busy || pending || !state.configured, value: row.efforts?.includes(state.reasoningDefaults?.[row.id]) ? state.reasoningDefaults[row.id] : 'default', onChange: event => act('reasoning-default', { model: row.id, tier: event.target.value }) },
                 h('option', { value: 'default' }, language === 'ru' ? 'По умолчанию' : 'Default'),
                 (row.efforts ?? []).map(level => h('option', { key: level, value: level }, language === 'ru' ? ({ minimal: 'Минимальное', low: 'Низкое', medium: 'Среднее', high: 'Высокое', xhigh: 'Очень высокое', max: 'Максимальное' }[level] ?? level) : level))),
@@ -432,6 +461,9 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
 
   // Встраивает коннектор в штатную страницу моделей, используя транспорт Electron или Web.
   function apply(ctx) {
+    for (const [locale, dict] of Object.entries(visibilityLabels)) {
+      ctx.effect(() => ctx.locale.register(visibilityNs, locale, dict));
+    }
     // В DSH rc.3 слот дополняет универсальный редактор; убираем его заглушку только у нашей карточки.
     ctx.effect(() => {
       const style = document.createElement('style');
@@ -489,6 +521,10 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         .dsh-codex-settings-dialog { width: 760px; font-size: 14px; line-height: 1.5; }
 
         .dsh-codex-settings-dialog p { margin: 12px 0; }
+        .dsh-codex-visibility { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; max-width: 100%; vertical-align: middle; cursor: pointer; }
+        .dsh-codex-visibility input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }
+        .dsh-codex-visibility input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+        .dsh-codex-visibility:has([aria-disabled=true]) { cursor: default; opacity: .6; }
         .dsh-codex-settings-dialog th, .dsh-codex-settings-dialog td { padding: 8px; border-bottom: 1px solid var(--dsw-alias-border-l3, #555); }
         .dsh-codex-settings-dialog select, .dsh-codex-settings-dialog button { font: inherit; color: inherit; background: var(--dsw-alias-bg-module-platform, #29292c); border: 1px solid var(--dsw-alias-border-l3, #555); border-radius: 6px; padding: 5px 9px; }
         .dsh-codex-settings-dialog button.dsh-codex-fast, button.dsh-codex-fast { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 30px; height: 30px; padding: 5px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-primary, #ddd); cursor: pointer; }
@@ -530,9 +566,9 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       document.head.appendChild(style);
       return () => style.remove();
     });
-    const send = async (action, body) => {
+    const send = async (action, body, signal) => {
       const transport = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis);
-      const response = await transport(`api/chatgpt-codex/${action}`, { method: ['compatibility', 'status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      const response = await transport(`api/chatgpt-codex/${action}`, { signal, method: ['compatibility', 'status', 'quota', 'quota-resets', 'quota-reset-history'].includes(action) ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const result = await response.json();
       if (!response.ok) throw Object.assign(new Error('CONNECTOR_REQUEST_FAILED'), { result });
       return result;
@@ -561,7 +597,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       name: 'plugins.detail.badge', id: 'chatgpt-codex-compatibility'
     }, ({ subject }) => subject.kind === 'bundle' && subject.pkg.name === packageName ? h(Compatibility, { send, language: language() }) : null));
     ctx.slots.inject('settings.models.provider-card', () => ctx.slots.register({
-      name: 'settings.models.provider-card', id: 'chatgpt-codex', key: 'chatgpt-codex',
+      name: 'settings.models.provider-card', id: 'chatgpt-codex', key: 'chatgpt-codex', locale: visibilityNs,
       inject: () => ({ send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
     }, Panel));
     ctx.inject(['modelDirectories'], scope => scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
@@ -605,5 +641,5 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     }, [send]);
     return compatibilityBadge(report, language);
   }
-  return { apply, inject: ['slots', 'connection'] };
+  return { apply, inject: ['slots', 'connection', 'locale'] };
 } });
