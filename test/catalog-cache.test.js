@@ -58,3 +58,11 @@ test('кэш сохраняет только разрешённые скорос
   assert.equal(saved.supports_search_tool, true);
   assert.doesNotMatch(await readFile(f.file, 'utf8'), /private|arbitrary|audio|"effort":"ultra"/);
 });
+
+test('кэш сохраняет меньший предел ответа, но отбрасывает испорченное значение', async t => {
+  const f = await fixture(t);
+  const models = [8192, -1, 0, '4096'].map((max_output_tokens, n) => ({ slug: 'm' + n, visibility: 'list', max_output_tokens }));
+  await f.open().save('account', { models });
+  const saved = await f.open().read('account');
+  assert.deepEqual(saved.models.map(m => m.max_output_tokens), [8192, undefined, undefined, undefined]);
+});

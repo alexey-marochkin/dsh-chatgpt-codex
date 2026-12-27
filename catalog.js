@@ -25,12 +25,11 @@ export function withExperimentalModels(native) {
 
 const LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-// Определяет поддержку Persistent режима по каталогу сервера или известной модели GPT-6.3 Astra.
+// Для явного списка уровней каталог подписки приоритетнее локальных догадок о модели.
 // entry — запись модели из ответа сервера, known — дескриптор модели с поддержкой рассуждений.
 export function supportsPersistent(entry, known) {
   if (!known?.reasoning) return false;
-  if (Array.isArray(entry?.supported_reasoning_levels) && entry.supported_reasoning_levels.some(item => item?.effort === 'persistent')) return true;
-  return entry?.slug === 'gpt-6.3-astra' && (!Array.isArray(entry?.supported_reasoning_levels) || entry.supported_reasoning_levels.length > 0);
+  return Array.isArray(entry?.supported_reasoning_levels) && entry.supported_reasoning_levels.some(item => item?.effort === 'persistent');
 }
 
 // Пересекает явно объявленные сервером усилия с уровнями, которые передаёт установленный pi-ai.
@@ -44,11 +43,10 @@ export function reasoningLevels(entry, known) {
   return efforts;
 }
 
-// Определяет поддержку расширенного контекста (1M) по потолку сервера или известным моделям с длинным окном.
+// Включаем расширение только при подтверждённом потолке, а не по названию модели.
 export function supportsExtendedContext(entry, base, defaultWindow = base?.contextWindow ?? 272000) {
-  if (!base || defaultWindow >= EXTENDED_CONTEXT_WINDOW) return false;
-  if (Number.isInteger(entry?.max_context_window) && entry.max_context_window > 0) return entry.max_context_window > defaultWindow;
-  return /(?:^|-)astra(?:$|-)/i.test(entry?.slug ?? '') || (entry?.slug !== 'gpt-5.5' && Array.isArray(base.cost?.tiers) && base.cost.tiers.length > 0);
+  return Boolean(base && defaultWindow < EXTENDED_CONTEXT_WINDOW && Number.isSafeInteger(entry?.max_context_window)
+    && entry.max_context_window > defaultWindow);
 }
 
 // Возвращает дескриптор известной модели или синтезирует его по метаданным /codex/models для новых релизов.
@@ -59,8 +57,8 @@ export function resolveCatalogModel(entry, known, extended = false) {
     ? ['text', 'image'].filter(item => entry.input_modalities.includes(item))
     : undefined;
   if (modalities && !modalities.includes('text')) return null;
-  const contextWindow = Number.isInteger(entry.context_window) && entry.context_window > 0 ? entry.context_window : undefined;
-  const maxContextWindow = Number.isInteger(entry.max_context_window) && entry.max_context_window > 0 ? entry.max_context_window : undefined;
+  const contextWindow = Number.isSafeInteger(entry.context_window) && entry.context_window > 0 ? entry.context_window : undefined;
+  const maxContextWindow = Number.isSafeInteger(entry.max_context_window) && entry.max_context_window > 0 ? entry.max_context_window : undefined;
   const existing = known.find(item => item.id === entry.slug);
   const input = modalities ?? ['text', 'image'];
   const windowSize = contextWindow ?? existing?.contextWindow ?? 272000;
@@ -77,13 +75,19 @@ export function resolveCatalogModel(entry, known, extended = false) {
     ...(input.includes('image') ? { inputLimits: IMAGE_LIMITS } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   };
-  const resolvedWindow = extended && supportsExtendedContext(entry, base, windowSize)
-    ? Math.max(EXTENDED_CONTEXT_WINDOW, maxContextWindow ?? 0)
-    : contextWindow;
+  const expanded = extended && supportsExtendedContext(entry, base, windowSize);
+  const limit = expanded ? Math.min(EXTENDED_CONTEXT_WINDOW, maxContextWindow) : Math.min(windowSize, maxContextWindow ?? windowSize);
+  // Для Astra/Sol с лимитом входа 872K DSH показывает сумму входа и резерва ответа.
+  // Другие окна суммарные. На малом окне нельзя занять весь вход резервом по умолчанию.
+  const split = expanded && limit === 872000 && /^gpt-\d+(?:\.\d+)?-(?:astra|sol)(?:$|-)/i.test(entry.slug);
+  const declared = Number.isSafeInteger(entry.max_output_tokens) && entry.max_output_tokens > 0 ? entry.max_output_tokens : undefined;
+  const output = Math.min(base.maxTokens ?? 128000, declared ?? Infinity, split ? 128000 : Math.floor(limit / 2));
+  if (!Number.isSafeInteger(output) || output < 16) return null;
   const efforts = reasoningLevels(entry, base);
   return {
     ...base,
-    ...(resolvedWindow ? { contextWindow: resolvedWindow } : {}),
+    ...(contextWindow || base.contextWindow || maxContextWindow ? { contextWindow: split ? limit + output : limit, maxTokens: output } : {}),
+    ...(split ? { codexInputLimit: limit } : {}),
     ...(existing && modalities ? { input: modalities } : {}),
     ...(Array.isArray(entry.supported_reasoning_levels) ? {
       reasoning: efforts.length > 0,
@@ -117,10 +121,17 @@ export function catalogRows(catalog, known) {
   return [...rows.values()];
 }
 
-// После выгрузки Billion Context оболочка WebSocket остаётся, но без живого прокси шлёт запросы напрямую.
-export function billionContextActive() {
-  return globalThis[Symbol.for('billion-context.native-ws-intercept')] === true &&
-    globalThis[Symbol.for('billion-context.native-intercept-state')] != null;
+// Контракт читается при итерации в области llm/stream. У старого перехватчика нет dshRoute.
+export function billionContextRoute(sessionId) {
+  const state = globalThis[Symbol.for('billion-context.native-intercept-state')];
+  if (!sessionId || !state) return undefined;
+  if (typeof state.dshRoute === 'function') {
+    const key = state.dshRoute(sessionId);
+    return typeof key === 'string' && key ? key : undefined;
+  }
+  if (globalThis[Symbol.for('billion-context.native-ws-intercept')] === true) {
+    return globalThis[Symbol.for('billion-context.native-intercept-state-seq')] ?? state;
+  }
 }
 
 // Форматирует метку времени в строку UTC вида YYYY-MM-DD HH:MM:SS UTC для дедлайна persistent режима.
@@ -160,7 +171,7 @@ export function persistentInstructions({ deadlineUtc, budgetMinutes, refreshMinu
   return [
     '## Persistent Mode',
     '',
-    'You are now in persistent mode for this session until explicitly disabled.',
+    'You are now in persistent mode for this turn until explicitly disabled.',
     `You have up to a ${duration} working budget (${renewal}). The deadline below takes precedence.`,
     'Do not rush, compromise on quality, or stop prematurely. Finish earlier if the task is complete.',
     '',
@@ -174,7 +185,7 @@ export function persistentInstructions({ deadlineUtc, budgetMinutes, refreshMinu
   ].join('\n');
 }
 
-// Встраивает инструкции persistent режима в стабильный префикс и отключает fixed-усилия внутри истории.
+// Не переписываем усилия уже завершённых ответов. Последнее изменение относится к новому запросу.
 function applyPersistentPayload(payload, persistent) {
   const nextReasoning = {
     ...(payload.reasoning && typeof payload.reasoning === 'object' ? payload.reasoning : {}),
@@ -182,9 +193,13 @@ function applyPersistentPayload(payload, persistent) {
     summary: payload.reasoning?.summary ?? 'auto'
   };
   if (!Array.isArray(payload.input)) return { ...payload, reasoning: nextReasoning };
-  const input = payload.input.map(item => (item?.type === 'configuration_update' && item.reasoning && typeof item.reasoning === 'object'
-    ? { ...item, reasoning: { ...item.reasoning, effort: 'disabled' } }
-    : item));
+  const input = payload.input.slice();
+  const update = input.findLast(item => item?.type === 'configuration_update' && item.reasoning?.effort !== undefined);
+  if (update && update.reasoning.effort !== 'disabled') {
+    const last = input.at(-1);
+    if (last.type === 'configuration_update') input[input.length - 1] = { ...last, reasoning: { ...last.reasoning, effort: 'disabled' } };
+    else input.push({ type: 'configuration_update', reasoning: { effort: 'disabled' } });
+  }
   // Вставляем сразу после ведущего developer-сообщения (или начальных объявлений инструментов), сохраняя стабильность префикса.
   let insertAt = 0;
   while (insertAt < input.length && ['additional_tools', 'tool_search_call', 'tool_search_output'].includes(input[insertAt]?.type)) {
@@ -197,26 +212,31 @@ function applyPersistentPayload(payload, persistent) {
   return { ...payload, input, reasoning: nextReasoning };
 }
 
-// Готовит бюджет, скорость и persistent режим после преобразований streamSimple, сохраняя штатный транспорт.
-// resolveSpeed возвращает tier модели, resolvePersistent — снимок бюджета текущего вызова или null.
-export function speedProvider(provider, resolveSpeed, resolvePersistent) {
+// Один владелец дельты: pi-ai напрямую, Billion Context при активной маршрутизации.
+// Вспомогательные вызовы не получают сокет и кэш основного чата ни в одном из режимов.
+export function speedProvider(provider, resolveSpeed, currentCall) {
   return { ...provider, streamSimple(model, context, options) {
     const tier = resolveSpeed(model.id);
-    const persistent = resolvePersistent?.(model.id, options) ?? null;
-    const main = options?.headers?.['x-bili-plugin-agent'] === 'main';
-    // pi-ai кеширует WebSocket по аккаунту и сессии, не учитывая назначение запроса.
-    // Вспомогательный вызов не должен занимать или наследовать сокет основного хода.
-    const isolated = !main && billionContextActive();
-    return provider.streamSimple(model, context, { ...options, ...(isolated ? { cacheRetention: 'none' } : {}), onPayload: async (body, requestModel) => {
-      // pi-ai урезает ответ по несжатой истории. Прокси резервирует исходный бюджет,
-      // а затем ограничивает его по сжатому входу, в том числе при инструментах в additional_tools.
-      if (main && billionContextActive() && Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens > 0) {
-        const budget = Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens, model.contextWindow);
-        if (Number.isSafeInteger(budget) && budget > body.max_output_tokens) body = { ...body, max_output_tokens: budget };
+    const { main, route, persistent } = currentCall?.() ?? {};
+    const proxy = main && route !== undefined;
+    const budget = Math.min(options?.maxTokens ?? Infinity, model.maxTokens ?? Infinity, model.contextWindow ?? Infinity);
+    if (budget < 16 || (options?.maxTokens !== undefined && !Number.isSafeInteger(options.maxTokens))) {
+      throw new RangeError('Codex требует целый лимит не менее 16 токенов на ответ.');
+    }
+    const sized = model.codexInputLimit && budget < model.maxTokens
+      ? { ...model, contextWindow: model.codexInputLimit + budget } : model;
+    return provider.streamSimple(sized, context, {
+      ...options, transport: proxy ? 'websocket' : 'auto',
+      ...(main ? {} : { cacheRetention: 'none' }), ...(Number.isSafeInteger(budget) ? { maxTokens: budget } : {}),
+      onPayload: async (body, requestModel) => {
+        // pi-ai урезает ответ по несжатой истории. Прокси уточнит лимит после сжатия, не превышая явный запрос.
+        if (proxy && Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens > 0 &&
+            Number.isSafeInteger(budget) && budget > body.max_output_tokens) body = { ...body, max_output_tokens: budget };
+        const payload = await options?.onPayload?.(body, requestModel) ?? body;
+        if (main && billionContextRoute(options.sessionId) !== route) throw new Error('Маршрут Codex изменён при подготовке запроса. Повторите запрос.');
+        const prepared = persistent ? applyPersistentPayload(payload, persistent) : payload;
+        return { ...prepared, service_tier: tier };
       }
-      const payload = await options?.onPayload?.(body, requestModel) ?? body;
-      const prepared = persistent ? applyPersistentPayload(payload, persistent) : payload;
-      return { ...prepared, service_tier: tier };
-    } });
+    });
   } };
 }

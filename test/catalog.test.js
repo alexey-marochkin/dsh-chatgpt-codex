@@ -1,7 +1,7 @@
 import { selectModels } from '../core.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withExperimentalModels, catalogRows, speedProvider, formatUtcTimestamp, persistentInstructions, resolvePersistentBudget } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, formatUtcTimestamp, persistentInstructions, resolvePersistentBudget, billionContextRoute } from '../catalog.js';
 
 test('каталог автоматически поддерживает новые чат-модели, отсекая не-текстовые и лишние скорости', () => {
   const rows = catalogRows({ models: [
@@ -12,7 +12,7 @@ test('каталог автоматически поддерживает нов�
   ] }, [{id:'known'}]);
   assert.deepEqual(rows, [
     {id:'known',supported:true,tiers:['default','priority','ultrafast'],efforts:[]},
-    {id:'gpt-6.4-astra',supported:true,experimental:true,extendedContext:true,tiers:['default','priority'],efforts:['low','xhigh']},
+    {id:'gpt-6.4-astra',supported:true,experimental:true,tiers:['default','priority'],efforts:['low','xhigh']},
     {id:'audio-only',supported:false,tiers:['default'],efforts:[]}
   ]);
 });
@@ -20,7 +20,7 @@ test('каталог автоматически поддерживает нов�
 test('тарифы gpt-6.3-astra заданы явно, 1M контекст включается по настройке, а будущие модели получают синтезированный дескриптор', () => {
   const known = withExperimentalModels([{ id: 'gpt-5.5', contextWindow: 272000, cost: { tiers: [{ inputTokensAbove: 272000 }] } }]);
   const serverCatalog = { models: [
-    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', context_window: 272000, max_context_window: 872000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] },
+    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', context_window: 272000, max_context_window: 872000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }, { effort: 'persistent' }] },
     { slug: 'gpt-5.5', display_name: 'GPT-5.5', visibility: 'list', context_window: 272000, max_context_window: 272000 },
     { slug: 'gpt-7-sol', display_name: 'GPT-7-Sol', visibility: 'list', context_window: 600000, input_modalities: ['text'], supports_search_tool: false, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'xhigh' }] }
   ] };
@@ -72,28 +72,32 @@ function enableProxy(t) {
   t.after(() => { delete globalThis[flag]; delete globalThis[state]; });
 }
 
-test('при активном billion-context служебные вызовы не используют WebSocket чата', t => {
-  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'default');
-  const call = headers => provider.streamSimple({ id: 'm' }, {}, { sessionId: 's', headers, cacheRetention: 'short' });
-  assert.equal(call({}).cacheRetention, 'short');
+test('служебный вызов изолирован; дельта только напрямую, в том числе при отключении прокси для чата', t => {
+  let main = false;
+  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'default', () => ({ main, route: billionContextRoute('s') }));
+  const call = () => provider.streamSimple({ id: 'm' }, {}, { sessionId: 's', cacheRetention: 'short' });
+  assert.equal(call().cacheRetention, 'none');
   enableProxy(t);
-  assert.equal(call({}).cacheRetention, 'none');
-  assert.equal(call({ 'x-bili-plugin-agent': 'main' }).cacheRetention, 'short');
+  assert.equal(call().cacheRetention, 'none');
+  main = true;
+  assert.equal(call().cacheRetention, 'short');
+  assert.equal(call().transport, 'websocket');
+  globalThis[state].dshRoute = () => undefined;
+  assert.equal(call().transport, 'auto');
+  assert.equal(call().cacheRetention, 'short');
 });
 
 test('основной запрос возвращает прокси бюджет до сжатия, не превышая лимиты запроса и модели', async t => {
   enableProxy(t);
-  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'priority');
+  const provider = speedProvider({ streamSimple: (_m, _c, options) => options }, () => 'priority', () => ({ main: true, route: billionContextRoute('s') }));
   const model = { id: 'm', contextWindow: 1000000, maxTokens: 64000 };
-  const headers = { 'x-bili-plugin-agent': 'main' };
   const body = { max_output_tokens: 16, input: [{ type: 'additional_tools', tools: [{ name: 'tool' }] }] };
-  const send = (payload, options = {}) => provider.streamSimple(model, {}, { headers, ...options }).onPayload(payload, model);
+  const send = (payload, options = {}) => provider.streamSimple(model, {}, { sessionId: 's', ...options }).onPayload(payload, model);
   assert.deepEqual(await send(body), { ...body, max_output_tokens: 64000, service_tier: 'priority' });
   assert.equal(body.max_output_tokens, 16);
   assert.equal((await send({ max_output_tokens: 2048 }, { maxTokens: 8192 })).max_output_tokens, 8192);
   assert.equal((await send(body, { maxTokens: 99000 })).max_output_tokens, 64000);
   assert.equal((await send(body, { maxTokens: 16 })).max_output_tokens, 16);
-  assert.equal((await send(body, { headers: {} })).max_output_tokens, 16);
   assert.equal((await send({})).max_output_tokens, undefined);
   const onPayload = async request => { request.max_output_tokens = 500; };
   assert.equal((await send(body, { onPayload })).max_output_tokens, 500);
@@ -178,7 +182,7 @@ test('persistent режим в speedProvider отключает fixed-effort, в
   const provider = speedProvider(
     { streamSimple: (_m, _c, o) => { options = o; return 'stream'; } },
     () => 'default',
-    () => activePersistent
+    () => ({ main: true, persistent: activePersistent })
   );
   provider.streamSimple({ id: 'gpt-6.3-astra' }, {}, {});
   const payload = await options.onPayload({
@@ -198,7 +202,8 @@ test('persistent режим в speedProvider отключает fixed-effort, в
   assert.equal(payload.input[2].content, persistentInstructions(activePersistent));
   assert.match(payload.input[2].content, /2-hour working budget .*no automatic refresh/);
   assert.match(payload.input[2].content, /The task deadline is 2026-12-17 12:00:00 UTC\./);
-  assert.equal(payload.input[3].reasoning.effort, 'disabled');
+  assert.equal(payload.input[3].reasoning.effort, 'medium');
+  assert.equal(payload.input.at(-1).reasoning.effort, 'disabled');
   assert.equal(payload.input[4].role, 'user');
 
   activePersistent = null;

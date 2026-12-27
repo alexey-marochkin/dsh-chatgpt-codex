@@ -8,7 +8,7 @@ const MAX_AGE = 24 * 60 * 60 * 1000;
 const CACHE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
 
 // Сопоставляет кэш с аккаунтом, не сохраняя исходный идентификатор аккаунта.
-function accountKey(accountId) { return createHash('sha256').update(accountId).digest('hex'); }
+export function accountKey(accountId) { return accountId ? createHash('sha256').update(accountId).digest('hex') : undefined; }
 
 // Хранит только публичные поля каталога; ошибки диска не блокируют подключение.
 export function createCatalogCache(file, now = Date.now) {
@@ -23,7 +23,8 @@ export function createCatalogCache(file, now = Date.now) {
           || !data.models.every(model => model && typeof model.slug === 'string' && model.slug && model.visibility === 'list'
             && (model.display_name === undefined || typeof model.display_name === 'string')
             && (model.context_window === undefined || (Number.isInteger(model.context_window) && model.context_window > 0))
-            && (model.max_context_window === undefined || (Number.isInteger(model.max_context_window) && model.max_context_window > 0))
+            && (model.max_context_window === undefined || (Number.isSafeInteger(model.max_context_window) && model.max_context_window > 0))
+            && (model.max_output_tokens === undefined || (Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0))
             && (model.input_modalities === undefined || (Array.isArray(model.input_modalities) && model.input_modalities.every(item => item === 'text' || item === 'image')))
             && (model.supports_search_tool === undefined || typeof model.supports_search_tool === 'boolean')
             && (model.supported_reasoning_levels === undefined || (Array.isArray(model.supported_reasoning_levels) && model.supported_reasoning_levels.every(item => item && CACHE_EFFORTS.includes(item.effort)))))) return null;
@@ -42,7 +43,8 @@ export function createCatalogCache(file, now = Date.now) {
             ...(model.service_tiers || model.additional_speed_tiers ? { service_tiers: catalogRows({ models: [model] }, [])[0].tiers.map(id => ({ id })) } : {}),
             ...(typeof model.display_name === 'string' ? { display_name: model.display_name } : {}),
             ...(Number.isInteger(model.context_window) && model.context_window > 0 ? { context_window: model.context_window } : {}),
-            ...(Number.isInteger(model.max_context_window) && model.max_context_window > 0 ? { max_context_window: model.max_context_window } : {}),
+            ...(Number.isSafeInteger(model.max_context_window) && model.max_context_window > 0 ? { max_context_window: model.max_context_window } : {}),
+            ...(Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0 ? { max_output_tokens: model.max_output_tokens } : {}),
             ...(Array.isArray(model.input_modalities) ? { input_modalities: model.input_modalities.filter(item => item === 'text' || item === 'image') } : {}),
             ...(typeof model.supports_search_tool === 'boolean' ? { supports_search_tool: model.supports_search_tool } : {})
           }));

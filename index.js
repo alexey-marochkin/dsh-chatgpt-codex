@@ -8,16 +8,17 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { imageProfile, inspectAdapter } from './adapter-contract.js';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { credentialStore, selectModels, beginLogin } from './core.js';
+import { credentialStore, selectModels, beginLogin, replayMessages, sessionConnections } from './core.js';
 import z from '@deepseek-ai/schemastery';
 import { randomUUID } from 'node:crypto';
 import { createJournal, settingsDiagnostic } from './journal.js';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
+import * as codexTransport from '@earendil-works/pi-ai/api/openai-codex-responses';
 import { createQuota } from './quota.js';
 import { createResets } from './resets.js';
-import { createCatalogCache } from './catalog-cache.js';
+import { createCatalogCache, accountKey } from './catalog-cache.js';
 import { createResetWarnings } from './reset-warnings.js';
-import { withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget, MAX_PERSISTENT_MINUTES } from './catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextRoute, resolvePersistentBudget, MAX_PERSISTENT_MINUTES } from './catalog.js';
 
 export const name = 'chatgpt-codex';
 export const inject = ['llm', 'credentials', 'connection', 'settings'];
@@ -41,9 +42,35 @@ export async function apply(ctx, config) {
   const journal = createJournal(ctx.logger, ctx.get('dshHomePath')?.('logs', 'dsh.log'));
   ctx.on('dispose', () => journal.flush());
   const settingsNs = ctx.fiber?.entry?.options.id ?? ROUTE;
-  // Отсчёт ведётся отдельно для каждого активного агента, в том числе у параллельных субагентов.
+  const connections = sessionConnections(id => {
+    codexTransport.closeOpenAICodexWebSocketSessions(id);
+    codexTransport.resetOpenAICodexWebSocketDebugStats?.(id);
+  });
+  ctx.on('dispose', () => connections.clear());
   const persistentBudgets = new Map();
-  ctx.on('agent/disposed', ({ agent }) => { persistentBudgets.delete(agent.id); });
+  const turns = new Map();
+  // Только зафиксированный конец хода завершает окно: agent/turn-stopping ещё допускает продолжение.
+  function endTurn(id) {
+    const current = turns.get(id);
+    current?.signal?.removeEventListener('abort', current.cancel);
+    turns.delete(id);
+    persistentBudgets.delete(id);
+  }
+  ctx.on('agent/pre-step', ({ agent, turn, signal, modelSelection }, next) => {
+    const id = agent.id;
+    if (turns.get(id)?.turn !== turn || modelSelection?.provider !== ROUTE || turns.get(id)?.model !== modelSelection.model) endTurn(id);
+    if (!turns.has(id) && modelSelection?.provider === ROUTE && !signal?.aborted) {
+      const cancel = () => endTurn(id);
+      signal?.addEventListener('abort', cancel, { once: true });
+      turns.set(id, { turn, signal, cancel, model: modelSelection.model });
+    }
+    return next();
+  });
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/end' && turns.get(session.id)?.turn === event.data.turn) endTurn(session.id);
+  });
+  ctx.on('agent/disposed', ({ agent }) => { endTurn(agent.id); connections.retire(agent.id); });
+  ctx.on('dispose', () => { for (const id of turns.keys()) endTurn(id); });
   // Внешний плагин задаёт всю политику сессии без изменения общих настроек провайдера.
   function persistentBudget(sessionId, model) {
     const policy = sessionId ? ctx.bail('chatgpt-codex/persistent-budget', { sessionId, model }) : undefined;
@@ -54,43 +81,49 @@ export async function apply(ctx, config) {
   const loopCalls = new WeakMap();
   ctx.on('llm/stream', (request, next) => {
     if (request.provider === ROUTE && request.sessionId && request.signal && !request.purpose && llmApi.isAgentLoopRequest?.(request)) {
-      loopCalls.set(request.signal, { id: request.sessionId, history: request.toolHistory });
+      loopCalls.set(request.signal, { id: request.sessionId, model: request.model, history: request.toolHistory, tools: request.tools });
     }
     return next();
   });
 
-  // Заголовок принадлежит локальному прокси. Название чата, сжатие и фоновые вызовы не помечаем.
-  function routeCall(options, model, dispatch) {
-    const call = loopCalls.get(options.signal);
-    const main = !options.purpose && (llmApi.isAgentLoopRequest?.(options) ||
-      (call && call.id === options.sessionId && call.history === options.toolHistory));
-    const rawEffort = options.reasoningEffort ?? reasoningDefault(model);
-    const persistent = !options.purpose && rawEffort === 'persistent' && supportsPersistentModel(model);
-    const routed = { ...options, reasoningEffort: rawEffort === 'persistent' ? undefined : rawEffort, provider: 'openai-codex' };
-    const needContext = (main && options.sessionId && billionContextActive()) || persistent;
-    if (!needContext) return dispatch(routed);
-    const budget = persistent ? persistentBudget(options.sessionId, model) : null;
-    const result = dispatch(routed);
-    if (!result || typeof result[Symbol.asyncIterator] !== 'function') return result;
-    const context = {
-      sessionId: main && options.sessionId ? options.sessionId : undefined,
-      main: Boolean(main && options.sessionId),
-      persistent: budget
-    };
-    return wrappedStream(result, context);
-  }
-  // Хранит служебный контекст текущего шага (основной поток и persistent-бюджет) через асинхронный стек.
   const callContext = new AsyncLocalStorage();
-  // Адаптер готовит заголовки и тело запроса при первом чтении потока, а не при создании итератора.
-  async function* wrappedStream(stream, context) {
-    const iterator = stream[Symbol.asyncIterator]();
+  let rejectedReplays = 0;
+  // Маршрут DSH известен только во время чтения итератора в области llm/stream.
+  async function* routeCall(options, model, dispatch, contextWindow) {
+    const { sessionId, signal } = options;
+    if (options.model !== undefined && options.model !== model) throw new Error('Модель не соответствует подготовленному запросу Codex.');
+    const call = loopCalls.get(signal);
+    const captured = call && call.id === sessionId && call.model === model && call.history === options.toolHistory;
+    const main = Boolean(!options.purpose && sessionId && (llmApi.isAgentLoopRequest?.(options) || captured));
+    const lock = main ? await connections.acquire(sessionId, signal) : undefined;
     try {
-      while (true) {
-        const item = await callContext.run(context, () => iterator.next());
-        if (item.done) return;
-        yield item.value;
+      const account = accountKey((await credentials.read())?.accountId);
+      signal?.throwIfAborted();
+      const route = main ? billionContextRoute(sessionId) : undefined;
+      lock?.select(route, model, account, contextWindow);
+      const effort = options.reasoningEffort ?? reasoningDefault(model);
+      const persistent = main && effort === 'persistent' && supportsPersistentModel(model);
+      if (main && !persistent) persistentBudgets.delete(sessionId);
+      const context = { main, route, account, persistent: persistent ? persistentBudget(sessionId, model) : null };
+      const request = { ...options, model, provider: 'openai-codex', reasoningEffort: effort === 'persistent' ? undefined : effort };
+      // Берём активный набор до проекции DSH: прошлые tool-addition не должны дублировать актуальные объявления.
+      if (route !== undefined && llmApi.projectToolUpdates) {
+        Object.assign(request, llmApi.projectToolUpdates(request.messages, captured ? call.tools : options.tools, undefined));
       }
-    } finally { await iterator.return?.(); }
+      request.messages = replayMessages(request.messages, model, account, legacyAccount, () => { rejectedReplays++; });
+      const iterator = callContext.run(context, () => dispatch(request)[Symbol.asyncIterator]());
+      try {
+        while (true) {
+          const item = await callContext.run(context, () => iterator.next());
+          if (item.done) return;
+          const chunk = item.value;
+          const state = chunk.replayState;
+          if (chunk.type === 'finish' && state?.response && account) {
+            yield { ...chunk, replayState: { ...state, response: { ...state.response, codexAccount: account } } };
+          } else yield chunk;
+        }
+      } finally { await iterator.return?.(); }
+    } finally { lock?.release(); }
   }
   const configured = () => config.providers.get()[ROUTE] !== undefined;
   ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber));
@@ -98,6 +131,12 @@ export async function apply(ctx, config) {
   // Сохраняем прежний ключ лимитов: этот вход теперь общий для моделей и статистики.
   const credentials = credentialStore(ctx.credentials, credentialKey(ROUTE, 'limits'));
   const provider = openaiCodexProvider();
+  // Между чтением истории и OAuth мог завершиться вход в другой аккаунт. Не отправляем старые подписи.
+  const oauth = { ...provider.auth.oauth, toAuth(grant) {
+    const call = callContext.getStore();
+    if (call && call.account !== accountKey(grant.accountId)) throw new Error('ACCOUNT_MISMATCH');
+    return provider.auth.oauth.toAuth(grant);
+  } };
   const quota = await createQuota({ credentials, oauth: provider.auth.oauth, journal });
   const resets = createResets({ credentials, oauth: provider.auth.oauth, journal });
   const resetWarnings = createResetWarnings({ credentials, resets, file: ctx.get('dshHomePath')?.('storages', 'chatgpt-codex', 'reset-warnings.json') });
@@ -155,6 +194,7 @@ export async function apply(ctx, config) {
   });
   const catalogCache = createCatalogCache(ctx.get('dshHomePath')?.('cache', 'chatgpt-codex', 'catalog.json'));
   const savedGrant = await credentials.read();
+  const legacyAccount = accountKey(savedGrant?.accountId);
   const cachedCatalog = await catalogCache.read(savedGrant?.accountId);
   let activeCatalog = cachedCatalog;
   let diagnostics = { source: cachedCatalog ? 'cache' : 'none', fetchedAt: cachedCatalog ? cachedCatalog.expiresAt - 86400000 : null, rows: catalogRows(cachedCatalog, known), error: null };
@@ -169,13 +209,14 @@ export async function apply(ctx, config) {
   let compatibility;
   // Проверяет новый снимок до уведомления потребителей о смене каталога.
   function updateProfiles() {
-    available = activeCatalog ? selectModels(activeCatalog, known, config.providers.get()[ROUTE]?.extendedContext) : [];
+    const snapshot = activeCatalog ? selectModels(activeCatalog, known, config.providers.get()[ROUTE]?.extendedContext) : [];
+    available = snapshot;
     profiles = new Map([['openai-codex', {
       provider: 'openai-codex', displayName: TITLE, piProvider: { ...speedProvider(provider, id => {
         const selected = config.providers.get()[ROUTE]?.speeds?.[id] ?? 'default';
         return diagnostics.rows.find(row => row.id === id)?.tiers.includes(selected) ? selected : 'default';
-      }, () => callContext.getStore()?.persistent ?? null), getModels: () => available, getAllModels: () => available },
-      modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 1800000,
+      }, () => callContext.getStore()), auth: { ...provider.auth, oauth }, getModels: () => snapshot, getAllModels: () => snapshot },
+      modelErrors: new Map(), configuredMaxTokens: new Map(snapshot.map(m => [m.id, m.maxTokens])), streamIdleTimeoutMs: 1800000,
       ...imageProfile
     }]]);
     compatibility = inspectAdapter(inner, available);
@@ -184,13 +225,7 @@ export async function apply(ctx, config) {
   let state = { status: savedGrant ? 'stored' : 'signed-out', modelCount: 0 };
   const inner = new PiAiAdapter({
     profiles: () => profiles, auth: { credentials }, resolveApiKey: async () => undefined,
-    prepareHeaders(request, headers) {
-      const store = callContext.getStore();
-      if (request.sessionId && !request.purpose && store?.main && store.sessionId === request.sessionId) {
-        headers.set('x-bili-plugin-agent', 'main');
-      }
-      return headers;
-    },
+    onReplayDegrade() { rejectedReplays++; },
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, path => ctx.get('fs')?.processPathFromHostPath(path), ref)
   });
@@ -300,14 +335,14 @@ export async function apply(ctx, config) {
       const prepared = await inner.prepareCall('openai-codex', model, signal);
       return { model: modelInfo(prepared.model), stream: options => {
         guard(model, options);
-        return routeCall(options, model, request => prepared.stream(request));
+        return routeCall(options, model, request => prepared.stream(request), prepared.model.context?.contextWindow);
       } };
     }
     // Передаёт запрос штатному механизму Responses, включая инструменты и поток ответа.
     stream(options) {
       expireCachedCatalog();
       compatibility.guard(options.model, options);
-      return routeCall(options, options.model, request => inner.stream(request));
+      return routeCall(options, options.model, request => inner.stream(request), available.find(m => m.id === options.model)?.contextWindow);
     }
     // При отсутствии оценки стоимости DSH использует свою нейтральную оценку.
     imageRequestPricing(_route, model) {
@@ -336,6 +371,7 @@ export async function apply(ctx, config) {
     if (attempt) throw new Error('LOGIN_BUSY');
     catalogRevision++;
     persistentBudgets.clear();
+    connections.clear();
     const controller = new AbortController();
     const operationId = randomUUID();
     journal.write('info', 'login.started', { operationId });
@@ -463,6 +499,7 @@ export async function apply(ctx, config) {
       if (action === 'logout') {
         catalogRevision++;
         persistentBudgets.clear();
+        connections.clear();
         await cancel();
         await resets.cancel();
         await loading?.catch(() => {});
@@ -497,7 +534,7 @@ export async function apply(ctx, config) {
       expireCachedCatalog();
       const settings = config.providers.get()[ROUTE];
       return Response.json({
-        ...state, modelCount: visibleModels(available).length, compatibility: compatibility.report, catalog: diagnostics,
+        ...state, modelCount: visibleModels(available).length, compatibility: compatibility.report, catalog: diagnostics, rejectedReplays,
         modelVisibility: settings?.modelVisibility ?? {}, reasoningDefaults: settings?.reasoningDefaults ?? {},
         speeds: settings?.speeds ?? {}, extendedContext: settings?.extendedContext ?? {},
         hasCredential: Boolean(await credentials.read()), configured: configured()

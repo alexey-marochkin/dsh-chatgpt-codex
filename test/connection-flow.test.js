@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { imageProfile, inspectAdapter } from '../adapter-contract.js';
-import { withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextRoute, resolvePersistentBudget } from '../catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
-import { credentialStore, selectModels, beginLogin } from '../core.js';
-import { createCatalogCache } from '../catalog-cache.js';
+import { credentialStore, selectModels, beginLogin, replayMessages, sessionConnections } from '../core.js';
+import { createCatalogCache, accountKey } from '../catalog-cache.js';
 import { createResetWarnings } from '../reset-warnings.js';
 
 // Подменяет внешние сервисы, сохраняя реальную оркестрацию входа и записи credentials.
@@ -19,7 +19,8 @@ async function setup(savedLimits = false) {
   const provider = { getModels: () => [], auth: { oauth: { login: () => { logins++; return new Promise((resolve, fail) => { finish = resolve; reject = fail; }); } } } };
   const context = {
     imageProfile, inspectAdapter, AsyncLocalStorage, llmApi: {},
-    withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID, AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response,
+    withExperimentalModels, catalogRows, speedProvider, billionContextRoute, resolvePersistentBudget, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID, AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response,
+    accountKey, replayMessages, sessionConnections,
     credentialKey: (provider, key) => `${provider}/${key}`,
     openaiCodexProvider: () => provider, createQuota: async () => quota, createResets: () => ({ cancel: async () => {} }),
     createModels: () => ({ setProvider() {}, getAuth: async () => ({ auth: { apiKey: 'model-token' } }) }),

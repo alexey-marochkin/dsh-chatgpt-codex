@@ -15,7 +15,8 @@ registerHooks({ resolve(specifier, context, next) {
 // Проверяет настоящий адаптер DSH на синтетическом OAuth и подменённом HTTP без чтения личных токенов.
 async function main() {
   const { Context } = await import('@deepseek-ai/cordis');
-  const { markAgentLoopRequest } = await import('@deepseek-ai/dsh-llm');
+  const { markAgentLoopRequest, BlockAssembler, createUserMessage, createDeveloperMessage, projectToolUpdates } = await import('@deepseek-ai/dsh-llm');
+  const { closeOpenAICodexWebSocketSessions } = await import('@earendil-works/pi-ai/api/openai-codex-responses');
 
   const { credentialKey } = await import('@deepseek-ai/dsh-credentials');
   const ctx = new Context();
@@ -63,7 +64,7 @@ async function main() {
     assert.equal(options.headers.Authorization, 'Bearer quota-only-token');
     return Response.json({ models: [
       { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1 Sol', visibility: 'list' },
-      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }] },
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', context_window: 272000, max_context_window: 872000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }, { effort: 'persistent' }] },
       { slug: 'gpt-6.9-future', display_name: 'GPT-6.9 Future', visibility: 'list', context_window: 400000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] }
     ] });
   };
@@ -124,12 +125,14 @@ async function main() {
   assert.deepEqual(astraInfo.reasoning.efforts.map(item => item.id), ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
   const toggleOn = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: true }) }));
   assert.equal(toggleOn.status, 200);
-  assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 1000000);
+  const extended = await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');
+  assert.equal(extended.defaultMaxTokens, 128000);
+  assert.equal(extended.context.contextWindow - extended.defaultMaxTokens, 872000);
   // Перехватываем сам кадр response.create: одной проверки заголовка недостаточно.
   const marker = Symbol.for('billion-context.native-ws-intercept');
   const liveState = Symbol.for('billion-context.native-intercept-state');
   const savedSocket = globalThis.WebSocket;
-  const jwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'test' } })).toString('base64url');
+  const jwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'quota-account' } })).toString('base64url');
   const grant = records.get(credentialKey('chatgpt-codex', 'limits')).payload;
   const saved = grant.access;
   grant.access = `test.${jwt}.test`;
@@ -148,11 +151,13 @@ async function main() {
     globalThis[marker] = bili;
     globalThis[liveState] = bili ? {} : undefined;
     const controller = new AbortController();
-    let lane, frame;
+    let session, frame;
     globalThis.WebSocket = class extends EventTarget {
       constructor(_url, init) {
         super();
-        lane = new Headers(init.headers).get('x-bili-plugin-agent');
+        const headers = new Headers(init.headers);
+        assert.equal(headers.has('x-bili-plugin-agent'), false);
+        session = headers.get('session-id');
         this.readyState = 1;
         queueMicrotask(() => this.dispatchEvent(new Event('open')));
       }
@@ -170,15 +175,18 @@ async function main() {
     assert.equal(frame?.type, 'response.create');
     assert.equal(frame.tools?.length ?? 0, 0);
     assert.equal(frame.input.find(item => item.type === 'additional_tools')?.tools.length, tools.length);
-    return [lane, frame.max_output_tokens];
+    assert.equal(frame.store, false);
+    assert.equal(frame.prompt_cache_key, purpose ? undefined : 'test-session');
+    assert.equal(session === 'test-session', !purpose);
+    return frame.max_output_tokens;
   }
   try {
-    assert.deepEqual(await capture({ bili: false }), [null, 16]);
-    assert.deepEqual(await capture({ purpose: 'session-title' }), [null, 16]);
-    assert.deepEqual(await capture({ count: 1400 }), ['main', 128000]);
-    assert.deepEqual(await capture(), ['main', 128000]);
-    assert.deepEqual(await capture({ maxTokens: 4096 }), ['main', 4096]);
-    assert.deepEqual(await capture({ maxTokens: 16 }), ['main', 16]);
+    assert.equal(await capture({ bili: false }), 16);
+    assert.equal(await capture({ purpose: 'session-title' }), 16);
+    assert.equal(await capture({ count: 1400 }), 128000);
+    assert.equal(await capture(), 128000);
+    assert.equal(await capture({ maxTokens: 4096 }), 4096);
+    assert.equal(await capture({ maxTokens: 16 }), 16);
     // У каждого параллельного вызова свой перехватчик кадра и контроллер отмены.
     const captures = new AsyncLocalStorage();
     globalThis[marker] = false;
@@ -234,8 +242,161 @@ async function main() {
     remove();
     assert.match(instruction(await capturePersistent('child')), /90-minute working budget .*every 30 minutes/);
     delete providerSettings.persistentBudget;
+
+    // Время хода отличается от времени жизни чата. Отмена и новый ход сбрасывают локальный бюджет.
+    const realClock = Date.now;
+    let now = realClock();
+    const lane = 'clock-step';
+    const tick = (turn, step, signal) => ctx.waterfall(ctx, 'agent/pre-step', { agent: { id: lane }, turn, step, signal,
+      modelSelection: { provider: 'chatgpt-codex', model: 'gpt-6.3-astra' } }, async () => ({ kind: 'enter', messages: [] }));
+    const deadline = async () => instruction(await capturePersistent(lane)).match(/The task deadline is (.*)\./)[1];
+    const at = minutes => new Date(now + minutes * 60000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+    try {
+      Date.now = () => now;
+      const turn = new AbortController();
+      await tick(1, 1, turn.signal);
+      const initial = await deadline();
+      now += 60000;
+      await tick(1, 2, turn.signal);
+      assert.equal(await deadline(), initial);
+      assert.equal(instruction(await capturePersistent(lane, { purpose: 'bili-summary' })), undefined);
+      assert.equal(await deadline(), initial);
+      providerSettings.persistentBudget = { budgetMinutes: 45, refreshMinutes: 0 };
+      assert.equal(await deadline(), at(44));
+      ctx.emit('session/event', { id: lane }, { type: 'turn/end', data: { turn: 1 } });
+      const second = new AbortController();
+      await tick(2, 1, second.signal);
+      assert.equal(await deadline(), at(45));
+      now += 60000;
+      assert.equal(instruction(await capturePersistent(lane, { reasoningEffort: 'high' })), undefined);
+      assert.equal(await deadline(), at(45));
+      now += 60000;
+      second.abort();
+      await tick(2, 1, new AbortController().signal);
+      assert.equal(await deadline(), at(45));
+      now += 60000;
+      await tick(3, 1, new AbortController().signal);
+      assert.equal(await deadline(), at(45));
+      ctx.emit('agent/disposed', { agent: { id: lane } });
+    } finally { Date.now = realClock; delete providerSettings.persistentBudget; }
     console.log('PASS: Persistent defaults, provider config, session override, deadline, bypass and removal');
     console.log('PASS: Codex response.create, 3834 messages, 121 additional_tools, output 128000, explicit limits and side calls');
+
+    // Контролируем повтор на реальном pi-ai: новый сокет, утрата предыдущего ответа и смена аккаунта.
+    const sid = 'routing-session', astra = 'gpt-6.3-astra';
+    const sent = [], history = [];
+    const baseline = [{ name: 'test_a', description: 'test', parameters: { type: 'object', properties: {} } }];
+    const addition = { ...baseline[0], name: 'test_b' };
+    let generation, sockets = 0, rejectNext = false;
+    globalThis[marker] = true;
+    globalThis[liveState] = { dshRoute: session => session === sid ? generation : undefined };
+    globalThis.WebSocket = class extends EventTarget {
+      constructor(_url, init) {
+        super();
+        this.headers = new Headers(init.headers);
+        this.socket = ++sockets;
+        this.readyState = 1;
+        queueMicrotask(() => this.dispatchEvent(new Event('open')));
+      }
+      send(data) {
+        const body = JSON.parse(data);
+        sent.push({ body, socket: this.socket, session: this.headers.get('session-id'), marker: this.headers.get('x-bili-plugin-agent') });
+        const i = sent.length;
+        const items = [{ type: 'reasoning', id: 'rs_' + i, encrypted_content: 'synthetic_' + i, summary: [{ type: 'summary_text', text: 'demo' }] },
+          { type: 'message', id: 'msg_' + i, role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }];
+        const id = 'resp_' + i;
+        const events = rejectNext ? [{ type: 'error', status: 400, error: { code: 'previous_response_not_found', message: 'Previous response not found' } }] : [
+          { type: 'response.created', response: { id, status: 'in_progress', output: [] } },
+          ...items.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item })),
+          { type: 'response.completed', response: { id, object: 'response', status: 'completed', output: items,
+            usage: { input_tokens: 1025, input_tokens_details: { cached_tokens: 1024 }, output_tokens: 2, total_tokens: 1027 } } }
+        ];
+        rejectNext = false;
+        setImmediate(() => { for (const event of events) this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); });
+      }
+      close() { this.readyState = 3; }
+    };
+    // Как в DSH: фиксируем исходные инструменты до projectToolUpdates, затем итерируем в области llm/stream.
+    async function run({ purpose, model = astra, level = 'high', toolChange = false, beforeRead } = {}) {
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'step ' + sent.length }], source: { kind: 'user' } });
+      const messages = purpose ? [prompt] : [...history, prompt];
+      const currentTools = [...baseline], toolHistory = { tools: baseline, updates: [] };
+      if (toolChange) {
+        const update = createDeveloperMessage({ source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: addition.name }] });
+        currentTools.push(addition);
+        messages.push(update);
+        toolHistory.updates.push({ messageId: update.id, additions: [addition] });
+      }
+      const options = Object.freeze({ provider: 'chatgpt-codex', model, sessionId: sid, messages: Object.freeze(messages),
+        signal: AbortSignal.timeout(6000), tools: currentTools, toolHistory, purpose, reasoningEffort: level });
+      if (!purpose) markAgentLoopRequest(options);
+      const prepared = await adapter.prepareCall(options.provider, options.model, options.signal);
+      const stream = ctx.waterfall(ctx, 'llm/stream', options, () => prepared.stream(Object.freeze({ ...options,
+        ...projectToolUpdates(options.messages, options.tools, prepared.model.toolUpdate, options.toolHistory) })));
+      beforeRead?.();
+      const assembled = new BlockAssembler();
+      for await (const chunk of stream) assembled.push(chunk);
+      assert.equal(assembled.finish.kind, 'stop');
+      assert.equal(assembled.usage.cacheReadTokens, 1024);
+      assert.match(assembled.replayState.response.codexAccount, /^[a-f0-9]{64}$/);
+      if (!purpose) history.push(prompt, assembled.message({ provider: options.provider, model, replayState: assembled.replayState }));
+      const last = sent.at(-1);
+      assert.equal(last.marker, null);
+      assert.equal(last.body.store, false);
+      assert.equal(last.body.prompt_cache_key, purpose ? undefined : sid);
+      assert.equal(last.session === sid, !purpose);
+      return last;
+    }
+    try {
+      const first = await run();
+      const service = await run({ purpose: 'session-title', level: 'persistent' });
+      assert.notEqual(service.socket, first.socket);
+      assert.equal(instruction(service.body), undefined);
+      const second = await run();
+      assert.equal(second.socket, first.socket);
+      assert.equal(second.body.previous_response_id, 'resp_1');
+      assert.equal(second.body.input.length, 1);
+      rejectNext = true;
+      const retry = await run();
+      assert.equal(sent.at(-2).body.previous_response_id, 'resp_3');
+      assert.equal(retry.body.previous_response_id, undefined);
+      assert.notEqual(retry.socket, first.socket);
+      assert.ok(retry.body.input.some(item => item.encrypted_content === 'synthetic_1'));
+      assert.ok(retry.body.input.some(item => item.id === 'msg_1' && item.phase === 'final_answer'));
+      const proxy = await run({ beforeRead() { generation = 'v1'; } });
+      assert.notEqual(proxy.socket, retry.socket);
+      assert.equal(proxy.body.previous_response_id, undefined);
+      const again = await run();
+      assert.equal(again.socket, proxy.socket);
+      assert.equal(again.body.previous_response_id, undefined);
+      const changed = await run({ toolChange: true });
+      assert.deepEqual(changed.body.input.find(x => x.type === 'additional_tools').tools.map(t => t.name), ['test_a', 'test_b']);
+      assert.ok(!changed.body.input.some(x => /^tool_search_/.test(x.type)));
+      generation = 'v2';
+      const fresh = await run();
+      assert.notEqual(fresh.socket, changed.socket);
+      const other = await run({ model: 'gpt-6.9-future' });
+      assert.notEqual(other.socket, fresh.socket);
+      assert.ok(!other.body.input.some(item => item.encrypted_content));
+      generation = undefined;
+      const direct = await run({ level: 'persistent' });
+      assert.notEqual(direct.socket, other.socket);
+      assert.ok(instruction(direct.body));
+      assert.ok(direct.body.input.some(item => item.encrypted_content === 'synthetic_1'));
+      grant.accountId = 'new-account';
+      const nextJwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: grant.accountId } })).toString('base64url');
+      grant.access = `test.${nextJwt}.test`;
+      const newer = await run();
+      assert.notEqual(newer.socket, direct.socket);
+      assert.ok(!newer.body.input.some(item => item.encrypted_content));
+      assert.equal(newer.body.previous_response_id, undefined);
+      const status = await routes.get('/api/chatgpt-codex/status').fetch(new Request('http://localhost/api/chatgpt-codex/status'));
+      assert.ok((await status.json()).rejectedReplays > 0);
+      console.log('PASS: собственный replay, прямые дельты и повтор, смена маршрута, инструментов, модели и аккаунта');
+    } finally {
+      grant.accountId = 'quota-account';
+      closeOpenAICodexWebSocketSessions(sid);
+    }
   } finally {
     delete globalThis[marker];
     delete globalThis[liveState];

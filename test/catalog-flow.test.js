@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { imageProfile, inspectAdapter } from '../adapter-contract.js';
-import { withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextRoute, resolvePersistentBudget } from '../catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -9,8 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
-import { credentialStore, selectModels, beginLogin } from '../core.js';
-import { createCatalogCache } from '../catalog-cache.js';
+import { credentialStore, selectModels, beginLogin, replayMessages, sessionConnections } from '../core.js';
+import { createCatalogCache, accountKey } from '../catalog-cache.js';
 import { createResetWarnings } from '../reset-warnings.js';
 
 const catalog = { models: [{ slug: 'model', visibility: 'list', display_name: 'Model' }] };
@@ -24,7 +24,8 @@ async function start(directory, fetch, accountId = 'account', modelVisibility = 
   const provider = { getModels: () => [{ id: 'model', reasoning: true }], auth: { oauth: {} } };
   const context = {
     imageProfile, inspectAdapter, AsyncLocalStorage, llmApi: {},
-    withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID,
+    withExperimentalModels, catalogRows, speedProvider, billionContextRoute, resolvePersistentBudget, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID,
+    accountKey, replayMessages, sessionConnections,
     AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response, fetch,
     credentialKey: (provider, key) => `${provider}/${key}`,
     openaiCodexProvider: () => provider,
@@ -34,9 +35,9 @@ async function start(directory, fetch, accountId = 'account', modelVisibility = 
     LlmAdapter: class {},
     PiAiAdapter: class {
       constructor(options) { this.options = options; }
-      stream(options) { return options; }
+      async *stream(options) { yield options; }
       async resolveModel(_route, model) { return { id: model ?? 'model', reasoning:{ efforts:[{id:'low'},{id:'high'}] } }; }
-      async prepareCall(_route, model) { return { model: await this.resolveModel(_route, model), stream: options => options }; }
+      async prepareCall(_route, model) { return { model: await this.resolveModel(_route, model), stream: options => this.stream(options) }; }
       async listModels() { return this.options.profiles().get('openai-codex').piProvider.getModels(); }
     },
     createJournal: () => ({ write() {}, flush() {} }), settingsDiagnostic: () => 'error'
@@ -202,24 +203,31 @@ test('переключатель 1M контекста обновляет окн
 });
 
 
+// Получает параметры ленивого стрима подменённого адаптера после реального выбора маршрута.
+async function routedEffort(adapter, options) {
+  const chunks = await Array.fromAsync(adapter.stream({ messages: [], ...options }));
+  assert.equal(chunks.length, 1);
+  return chunks[0].reasoningEffort;
+}
+
 test('уровень по умолчанию действует в обоих путях запроса, явный выбор чата важнее', async t => {
   const app = await start(await directory(t), async () => Response.json({models:[{slug:'model',visibility:'list',supported_reasoning_levels:[{effort:'low'},{effort:'high'}]}]}));
   await app.call('refresh');
   assert.equal((await app.call('reasoning-default', {model:'model',tier:'max'})).status, 400);
   assert.equal((await app.call('reasoning-default', {model:'model',tier:'high'})).status, 200);
-  assert.equal(app.adapter.stream({model:'model'}).reasoningEffort, 'high');
+  assert.equal(await routedEffort(app.adapter, { model: 'model' }), 'high');
   const prepared = await app.adapter.prepareCall('chatgpt-codex','model');
   assert.equal((await app.adapter.resolveModel('chatgpt-codex','model')).reasoning.defaultEffort, 'high');
   assert.equal(prepared.model.reasoning.defaultEffort, 'high');
-  assert.equal(prepared.stream({}).reasoningEffort, 'high');
-  assert.equal(prepared.stream({reasoningEffort:'low'}).reasoningEffort, 'low');
+  assert.equal(await routedEffort(prepared, {}), 'high');
+  assert.equal(await routedEffort(prepared, { reasoningEffort: 'low' }), 'low');
   await app.call('reasoning-default', {model:'model',tier:'default'});
-  assert.equal(app.adapter.stream({model:'model'}).reasoningEffort, undefined);
+  assert.equal(await routedEffort(app.adapter, { model: 'model' }), undefined);
 });
 
 test('gpt-6.3-astra предлагает persistent режим в resolveModel и не передаёт его сырым в pi-ai', async t => {
   const app = await start(await directory(t), async () => Response.json({ models: [
-    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }] }
+    { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }, { effort: 'persistent' }] }
   ] }));
   await app.call('refresh');
   const info = await app.adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');
@@ -227,7 +235,6 @@ test('gpt-6.3-astra предлагает persistent режим в resolveModel �
   const saved = await (await app.call('reasoning-default', { model: 'gpt-6.3-astra', tier: 'persistent' })).json();
   assert.equal(saved.reasoningDefaults['gpt-6.3-astra'], 'persistent');
   assert.equal((await app.adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).reasoning.defaultEffort, 'persistent');
-  // В синхронном тестовом адаптере проверяем, что сырое усилие persistent не передаётся в PiAiAdapter.
-  assert.equal(app.adapter.stream({ model: 'gpt-6.3-astra' }).reasoningEffort, undefined);
-  assert.equal(app.adapter.stream({ model: 'gpt-6.3-astra', reasoningEffort: 'persistent', purpose: 'session-title' }).reasoningEffort, undefined);
+  assert.equal(await routedEffort(app.adapter, { model: 'gpt-6.3-astra' }), undefined);
+  assert.equal(await routedEffort(app.adapter, { model: 'gpt-6.3-astra', reasoningEffort: 'persistent', purpose: 'session-title' }), undefined);
 });
