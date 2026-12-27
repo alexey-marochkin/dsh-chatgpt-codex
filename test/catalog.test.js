@@ -1,7 +1,7 @@
 import { selectModels } from '../core.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withExperimentalModels, catalogRows, speedProvider } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, formatUtcTimestamp, persistentInstructions, resolvePersistentBudget } from '../catalog.js';
 
 test('каталог автоматически поддерживает новые чат-модели, отсекая не-текстовые и лишние скорости', () => {
   const rows = catalogRows({ models: [
@@ -25,7 +25,11 @@ test('тарифы gpt-6.3-astra заданы явно, 1M контекст вк
     { slug: 'gpt-7-sol', display_name: 'GPT-7-Sol', visibility: 'list', context_window: 600000, input_modalities: ['text'], supports_search_tool: false, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'xhigh' }] }
   ] };
   const rows = catalogRows(serverCatalog, known);
-  assert.equal(rows.find(row => row.id === 'gpt-6.3-astra').extendedContext, true);
+  const astraRow = rows.find(row => row.id === 'gpt-6.3-astra');
+  assert.equal(astraRow.extendedContext, true);
+  assert.equal(astraRow.experimental, undefined);
+  assert.equal(astraRow.persistent, true);
+  assert.deepEqual(astraRow.efforts, ['low', 'high', 'max', 'persistent']);
   assert.equal(rows.find(row => row.id === 'gpt-5.5').extendedContext, undefined);
   assert.equal(rows.find(row => row.id === 'gpt-7-sol').extendedContext, undefined);
   const [astra, legacy, future] = selectModels(serverCatalog, known);
@@ -116,4 +120,90 @@ test('уровни рассуждения пересекаются с катал
   assert.equal(model.thinkingLevelMap.medium, null);
   assert.equal(model.thinkingLevelMap.minimal, null);
   assert.equal(model.thinkingLevelMap.off, null);
+});
+
+const minute = 60_000;
+const start = Date.UTC(2026, 11, 17, 8);
+
+test('Persistent сохраняет прежние 24/12 часов, обновляя срок только на границе интервала', () => {
+  const windows = new Map();
+  const at = minutes => resolvePersistentBudget(windows, 'lead', {}, start + minutes * minute);
+  assert.equal(at(0).deadlineUtc, '2026-12-18 08:00:00 UTC');
+  assert.deepEqual(at(719), at(0));
+  assert.equal(at(720).deadlineUtc, '2026-12-18 20:00:00 UTC');
+  assert.match(persistentInstructions(at(721)), /24-hour working budget .*every 12 hours/);
+});
+
+test('Persistent разделяет окна сессий; нулевой интервал не продлевает даже истёкший бюджет', () => {
+  const windows = new Map();
+  const fixed = { budgetMinutes: 120, refreshMinutes: 0 };
+  const rolling = { budgetMinutes: 45, refreshMinutes: 15 };
+  const child = resolvePersistentBudget(windows, 'child', fixed, start);
+  const other = resolvePersistentBudget(windows, 'other', rolling, start + minute);
+  assert.equal(child.deadlineUtc, '2026-12-17 10:00:00 UTC');
+  assert.equal(other.deadlineUtc, '2026-12-17 08:46:00 UTC');
+  assert.equal(resolvePersistentBudget(windows, 'other', rolling, start + 16 * minute).deadlineUtc, '2026-12-17 09:01:00 UTC');
+  assert.match(persistentInstructions(other), /45-minute working budget .*every 15 minutes/);
+  assert.deepEqual(resolvePersistentBudget(windows, 'child', { ...fixed }, start + 180 * minute), child);
+  assert.equal(resolvePersistentBudget(windows, 'a', { budgetMinutes: 120 }, start).refreshMinutes, 0);
+  assert.equal(resolvePersistentBudget(windows, 'child', { budgetMinutes: 30 }, start + minute).deadlineUtc, '2026-12-17 08:30:00 UTC');
+  resolvePersistentBudget(windows, undefined, rolling, start);
+  assert.equal(windows.has(undefined), false);
+});
+
+test('внешний дедлайн ограничивает обновления, в том числе после восстановления сессии', () => {
+  const windows = new Map();
+  const settings = { budgetMinutes: 60, refreshMinutes: 30, deadlineAt: start + 75 * minute };
+  const at = minutes => resolvePersistentBudget(windows, 'child', settings, start + minutes * minute);
+  assert.equal(at(0).deadlineUtc, '2026-12-17 09:00:00 UTC');
+  assert.equal(at(30).deadlineUtc, '2026-12-17 09:15:00 UTC');
+  windows.clear();
+  assert.equal(at(80).deadlineUtc, '2026-12-17 09:15:00 UTC');
+});
+
+test('неверные настройки Persistent отклоняются до изменения дедлайна', () => {
+  const windows = new Map();
+  for (const settings of [false, [], Promise.resolve({}), { budgetMs: 120 }, { budgetMinutes: 0 }, { budgetMinutes: '2' },
+    { budgetMinutes: Infinity }, { budgetMinutes: 1.5 }, { budgetMinutes: Number.MAX_SAFE_INTEGER },
+    { refreshMinutes: -1 }, { budgetMinutes: 30, refreshMinutes: 31 }, { deadlineAt: '2026-01-01' }]) {
+    assert.throws(() => resolvePersistentBudget(windows, 'child', settings, start), /INVALID_PERSISTENT_BUDGET/);
+  }
+  assert.equal(windows.size, 0);
+});
+
+test('persistent режим в speedProvider отключает fixed-effort, вставляет инструкции с дедлайном и сохраняет префикс', async () => {
+  const deadlineUtc = formatUtcTimestamp(Date.UTC(2026, 11, 17, 12, 0, 0));
+  let activePersistent = { deadlineUtc, budgetMinutes: 120, refreshMinutes: 0 };
+  let options;
+  const provider = speedProvider(
+    { streamSimple: (_m, _c, o) => { options = o; return 'stream'; } },
+    () => 'default',
+    () => activePersistent
+  );
+  provider.streamSimple({ id: 'gpt-6.3-astra' }, {}, {});
+  const payload = await options.onPayload({
+    model: 'gpt-6.3-astra',
+    reasoning: { effort: 'high', summary: 'auto' },
+    input: [
+      { type: 'additional_tools', role: 'developer', tools: [{ name: 't1' }] },
+      { role: 'developer', content: 'Base system' },
+      { type: 'configuration_update', reasoning: { effort: 'medium' } },
+      { role: 'user', content: [{ type: 'input_text', text: 'Go' }] }
+    ]
+  });
+  assert.deepEqual(payload.reasoning, { effort: 'disabled', summary: 'auto' });
+  assert.equal(payload.input[0].type, 'additional_tools');
+  assert.equal(payload.input[1].content, 'Base system');
+  assert.equal(payload.input[2].role, 'developer');
+  assert.equal(payload.input[2].content, persistentInstructions(activePersistent));
+  assert.match(payload.input[2].content, /2-hour working budget .*no automatic refresh/);
+  assert.match(payload.input[2].content, /The task deadline is 2026-12-17 12:00:00 UTC\./);
+  assert.equal(payload.input[3].reasoning.effort, 'disabled');
+  assert.equal(payload.input[4].role, 'user');
+
+  activePersistent = null;
+  provider.streamSimple({ id: 'gpt-6.3-astra' }, {}, {});
+  const ordinary = await options.onPayload({ model: 'gpt-6.3-astra', reasoning: { effort: 'high' }, input: [{ role: 'user', content: 'Hi' }] });
+  assert.deepEqual(ordinary.reasoning, { effort: 'high' });
+  assert.equal(ordinary.input.length, 1);
 });

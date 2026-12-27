@@ -45,19 +45,28 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-1m' + (enabled ? ' dsh-codex-1m-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Контекст 1M ' : '1M context ') + model, disabled, onClick, title: hint }, '1M'));
   }
 
+  // Переключает автономный режим Persistent (∞); бюджет времени определяет адаптер.
+  function PersistentButton({ enabled, disabled, onClick, model, language }) {
+    const hint = language === 'ru' ? 'Persistent (∞): длительная автономная работа с самопроверкой и продолжением до достижения цели. Быстрее расходует лимит подписки.' : 'Persistent (∞): extended autonomous reasoning with self-verification until the goal is complete. Uses plan limits faster.';
+    return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-persistent' + (enabled ? ' dsh-codex-persistent-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Persistent режим ' : 'Persistent mode ') + model, disabled, onClick, title: hint }, '∞'));
+  }
+
   // Ограничивает переключатель выбранной моделью нашего поставщика; смена модели пересоздаёт состояние.
   function FastMenu({ directory, ...props }) {
     const state = React.useSyncExternalStore(callback => directory.subscribe(callback), () => directory.getSnapshot());
-    return state.current?.provider === 'chatgpt-codex' ? h(FastMenuControl, { ...props, key: state.current.model, model: state.current.model }) : null;
+    return state.current?.provider === 'chatgpt-codex' ? h(FastMenuControl, { ...props, key: state.current.model, model: state.current.model, currentEffort: state.current.reasoningEffort }) : null;
   }
 
   // Читает и сохраняет те же режимы, что в настройках; устаревшие ответы после смены модели игнорируются.
-  function FastMenuControl({ model, send, language, locked, reportFailure }) {
+  function FastMenuControl({ model, currentEffort, selectModel, send, language, locked, reportFailure }) {
     const [state, setState] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
     const alive = React.useRef(false);
     const changing = React.useRef(false);
     const revision = React.useRef(0);
+    // Запоминает предыдущий фиксированный уровень рассуждения для возврата при выключении Persistent.
+    const prevEffortRef = React.useRef(undefined);
+    if (currentEffort && currentEffort !== 'persistent') prevEffortRef.current = currentEffort;
     React.useEffect(() => {
       alive.current = true;
       let timer;
@@ -73,9 +82,12 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     const row = state?.catalog?.rows.find(item => item.id === model && item.supported);
     const tier = row?.tiers.includes('priority') ? 'priority' : row?.tiers.includes('fast') ? 'fast' : null;
     const canExtend = Boolean(row?.extendedContext);
-    if ((!tier && !canExtend) || !state?.hasCredential || !state.configured) return null;
+    const canPersistent = Boolean(row?.persistent || row?.efforts?.includes('persistent'));
+    if ((!tier && !canExtend && !canPersistent) || !state?.hasCredential || !state.configured) return null;
     const enabled = ['priority', 'fast'].includes(state.speeds?.[model]);
     const contextEnabled = Boolean(state.extendedContext?.[model]);
+    const defaultEffort = row?.efforts?.includes(state.reasoningDefaults?.[model]) ? state.reasoningDefaults[model] : undefined;
+    const persistentEnabled = canPersistent && (currentEffort ?? defaultEffort) === 'persistent';
     // Меняет только явно выбранную модель, не отправляя запрос генерации и не меняя рассуждение.
     async function change(action, payload, messageRu, messageEn) {
       if (locked || changing.current) return;
@@ -86,9 +98,37 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       catch { if (alive.current) reportFailure(language === 'ru' ? messageRu : messageEn); }
       finally { changing.current = false; if (alive.current) setBusy(false); }
     }
+    // Переключает уровень рассуждения сессии в Persistent (∞) и возвращает прежний уровень при выключении.
+    async function togglePersistent() {
+      if (locked || changing.current) return;
+      if (typeof selectModel !== 'function') {
+        await change('reasoning-default', { model, tier: persistentEnabled ? 'default' : 'persistent' }, 'Не удалось изменить Persistent режим.', 'Could not change Persistent mode.');
+        return;
+      }
+      changing.current = true;
+      setBusy(true);
+      try {
+        let nextEffort;
+        if (persistentEnabled) {
+          const fallback = row.efforts?.includes('high') ? 'high' : row.efforts?.find(item => item !== 'persistent');
+          nextEffort = defaultEffort === 'persistent' ? (prevEffortRef.current ?? fallback) : prevEffortRef.current;
+        } else {
+          nextEffort = 'persistent';
+        }
+        const result = await selectModel({ provider: 'chatgpt-codex', model, ...(nextEffort ? { reasoningEffort: nextEffort } : {}) });
+        if (result?.ok === false && alive.current) reportFailure(language === 'ru' ? 'Не удалось изменить Persistent режим.' : 'Could not change Persistent mode.');
+      } catch {
+        if (alive.current) reportFailure(language === 'ru' ? 'Не удалось изменить Persistent режим.' : 'Could not change Persistent mode.');
+      } finally {
+        changing.current = false;
+        if (alive.current) setBusy(false);
+      }
+    }
     const fastRow = tier ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Ускорение Codex' : 'Codex acceleration'), h(FastButton, { enabled, disabled: locked || busy, onClick: () => change('speed', { model, tier: enabled ? 'default' : tier }, 'Не удалось изменить ускорение Codex.', 'Could not change Codex acceleration.'), model, language })) : null;
     const contextRow = canExtend ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Контекст 1M' : '1M context'), h(ContextButton, { enabled: contextEnabled, disabled: locked || busy, onClick: () => change('extended-context', { model, enabled: !contextEnabled }, 'Не удалось изменить размер контекста.', 'Could not change context window.'), model, language })) : null;
-    return fastRow && contextRow ? h('div', { className: 'dsh-codex-options-group' }, fastRow, contextRow) : (fastRow ?? contextRow);
+    const persistentRow = canPersistent ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Режим Persistent' : 'Persistent mode'), h(PersistentButton, { enabled: persistentEnabled, disabled: locked || busy, onClick: togglePersistent, model, language })) : null;
+    const rows = [fastRow, contextRow, persistentRow].filter(Boolean);
+    return rows.length > 1 ? h('div', { className: 'dsh-codex-options-group' }, ...rows) : (rows[0] ?? null);
   }
 
   // Нативная подсказка открывается над таблицей и закрывается по Escape или клику снаружи.
@@ -271,7 +311,15 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       if (!open) return;
       const place = () => {
         const rect = root.current?.getBoundingClientRect();
-        if (rect) setPosition({ bottom: Math.max(12, window.innerHeight - rect.top + 8), right: Math.max(12, Math.min(window.innerWidth - 340, window.innerWidth - rect.right)) });
+        if (!rect) return;
+        const right = Math.max(12, Math.min(window.innerWidth - 352, window.innerWidth - rect.right));
+        const spaceAbove = rect.top - 20;
+        const spaceBelow = window.innerHeight - rect.bottom - 20;
+        if (spaceBelow > spaceAbove) {
+          setPosition({ top: Math.max(12, rect.bottom + 8), right, maxHeight: Math.max(180, Math.min(Math.round(window.innerHeight * 0.7), spaceBelow)) });
+        } else {
+          setPosition({ bottom: Math.max(12, window.innerHeight - rect.top + 8), right, maxHeight: Math.max(180, Math.min(Math.round(window.innerHeight * 0.7), spaceAbove)) });
+        }
       };
       place();
       panel.current?.querySelector('button')?.focus();
@@ -431,7 +479,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         actionError && !actionError.visibilityModel && h('p', { role: 'alert' }, t.failed),
         h('p', null, (language === 'ru' ? 'Источник: ' : 'Source: ') + ({ network: language === 'ru' ? 'сервер' : 'server', cache: language === 'ru' ? 'кэш' : 'cache', expired: language === 'ru' ? 'кэш истёк' : 'expired cache', none: '—' }[state.catalog.source] ?? '—') + (state.catalog.fetchedAt ? ' · ' + new Date(state.catalog.fetchedAt).toLocaleString(language) : '')),
         state.catalog.error && h('p', { role: 'status' }, (language === 'ru' ? 'Ошибка обновления: ' : 'Refresh error: ') + state.catalog.error),
-        h('p', null, language === 'ru' ? 'Уровень рассуждения по умолчанию применяется, когда в чате выбран вариант «По умолчанию». Явный выбор в чате важнее. Молния — отдельное ускорение, 1M — расширенное окно контекста до 1 млн токенов (оба режима могут быстрее расходовать квоту).' : 'The default reasoning level applies when the chat uses Default. Explicit chat choices take precedence. Lightning toggles acceleration and 1M enables the 1M-token context window (both may use quota faster).'),
+        h('p', null, language === 'ru' ? 'Уровень рассуждения по умолчанию применяется, когда в чате выбран вариант «По умолчанию». Явный выбор в чате важнее. Молния — отдельное ускорение, 1M — расширенное окно контекста до 1 млн токенов, ∞ — автономный Persistent режим (все режимы могут быстрее расходовать квоту).' : 'The default reasoning level applies when the chat uses Default. Explicit chat choices take precedence. Lightning toggles acceleration, 1M enables the 1M-token context window, and ∞ toggles autonomous Persistent mode (all may use quota faster).'),
         h('p', null, text(state.configured ? 'hint' : 'setup')),
         h('table', { style: { width: '100%', textAlign: 'left' }, 'aria-busy': busy },
           h('thead', null, h('tr', null, h('th', { scope: 'col' }, text('show')), h('th', { scope: 'col' }, language === 'ru' ? 'Рассуждение по умолчанию / режимы' : 'Default reasoning / modes'))),
@@ -447,9 +495,10 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
             h('td', null, row.supported ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 } },
               h('select', { 'aria-label': (language === 'ru' ? 'Рассуждение по умолчанию ' : 'Default reasoning ') + row.id, disabled: busy || pending || !state.configured, value: row.efforts?.includes(state.reasoningDefaults?.[row.id]) ? state.reasoningDefaults[row.id] : 'default', onChange: event => act('reasoning-default', { model: row.id, tier: event.target.value }) },
                 h('option', { value: 'default' }, language === 'ru' ? 'По умолчанию' : 'Default'),
-                (row.efforts ?? []).map(level => h('option', { key: level, value: level }, language === 'ru' ? ({ minimal: 'Минимальное', low: 'Низкое', medium: 'Среднее', high: 'Высокое', xhigh: 'Очень высокое', max: 'Максимальное' }[level] ?? level) : level))),
+                (row.efforts ?? []).map(level => h('option', { key: level, value: level }, language === 'ru' ? ({ minimal: 'Минимальное', low: 'Низкое', medium: 'Среднее', high: 'Высокое', xhigh: 'Очень высокое', max: 'Максимальное', persistent: 'Persistent ∞' }[level] ?? level) : (level === 'persistent' ? 'Persistent ∞' : level)))),
               row.tiers.some(tier => tier === 'priority' || tier === 'fast') && h(FastButton, { enabled: ['priority', 'fast'].includes(state.speeds?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('speed', { model: row.id, tier: ['priority', 'fast'].includes(state.speeds?.[row.id]) ? 'default' : row.tiers.includes('priority') ? 'priority' : 'fast' }) }),
-              row.extendedContext && h(ContextButton, { enabled: Boolean(state.extendedContext?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('extended-context', { model: row.id, enabled: !state.extendedContext?.[row.id] }) }))
+              row.extendedContext && h(ContextButton, { enabled: Boolean(state.extendedContext?.[row.id]), model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('extended-context', { model: row.id, enabled: !state.extendedContext?.[row.id] }) }),
+              (row.persistent || row.efforts?.includes('persistent')) && h(PersistentButton, { enabled: state.reasoningDefaults?.[row.id] === 'persistent', model: row.id, language, disabled: busy || pending || !state.configured, onClick: () => act('reasoning-default', { model: row.id, tier: state.reasoningDefaults?.[row.id] === 'persistent' ? 'default' : 'persistent' }) }))
 
               : (language === 'ru' ? 'Нужна поддержка в адаптере DSH/pi-ai' : 'Requires DSH/pi-ai adapter support'))))))),
       footerTarget ? createPortal(applyButton, footerTarget) : applyButton,
@@ -474,7 +523,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         .jrmgQW_rowCard:has(.dsh-chatgpt-codex):not(:has(> .jrmgQW_editor)) .dsh-chatgpt-codex { display: none; }
         .dsh-chatgpt-codex { color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 22px; }
         .dsh-chatgpt-codex p { margin: 0 0 12px; }
-        .dsh-quota-anchor { display: inline-flex; }
+        .dsh-quota-anchor { display: inline-flex; align-items: center; gap: 6px; }
         .dsh-quota-pill { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-tertiary, #aaa); padding: 2px 6px; font-family: inherit; font-size: var(--dsh-content-font-size-secondary, 13px); white-space: nowrap; cursor: pointer; }
         .dsh-quota-pill > svg { display: block; flex: 0 0 16px; width: 16px; min-width: 16px; height: 16px; }
         .dsh-quota-pill .dsh-quota-short { display: none; }
@@ -536,6 +585,11 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         .dsh-codex-settings-dialog button.dsh-codex-1m.dsh-codex-1m-on, button.dsh-codex-1m.dsh-codex-1m-on { border-color: transparent; background: var(--dsw-alias-button-primary-fill, #ddd); color: var(--dsw-alias-label-primary-foreground, #111); }
         button.dsh-codex-1m:focus-visible { outline: 2px solid var(--dsw-alias-label-link, #a99aff); outline-offset: 2px; }
         button.dsh-codex-1m:disabled { opacity: .5; cursor: default; }
+        .dsh-codex-settings-dialog button.dsh-codex-persistent, button.dsh-codex-persistent { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-width: 34px; height: 30px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l3, #555); border-radius: 7px; background: transparent; color: var(--dsw-alias-label-tertiary, #aaa); font-size: 15px; font-weight: 700; line-height: 1; cursor: pointer; }
+        .dsh-codex-settings-dialog button.dsh-codex-persistent:hover, button.dsh-codex-persistent:hover { border-color: var(--dsw-alias-label-primary, #ddd); color: var(--dsw-alias-label-primary, #ddd); }
+        .dsh-codex-settings-dialog button.dsh-codex-persistent.dsh-codex-persistent-on, button.dsh-codex-persistent.dsh-codex-persistent-on { border-color: transparent; background: var(--dsw-alias-button-primary-fill, #ddd); color: var(--dsw-alias-label-primary-foreground, #111); }
+        button.dsh-codex-persistent:focus-visible { outline: 2px solid var(--dsw-alias-label-link, #a99aff); outline-offset: 2px; }
+        button.dsh-codex-persistent:disabled { opacity: .5; cursor: default; }
         .dsh-codex-fast-menu { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 12px; font-size: 13px; }
         .dsh-codex-settings-dialog button.dsh-experimental-mark { margin-left: 6px; padding: 2px 5px; color: var(--dsw-alias-state-warning-primary, #eab308); background: transparent; border: 0; cursor: pointer; }
         .dsh-experimental-popup { position: fixed; inset: auto; left: clamp(8px, anchor(left), calc(100vw - min(17rem, 90vw) - 8px)); bottom: calc(anchor(top) + 4px); width: max-content; max-width: min(17rem, 90vw); box-sizing: border-box; margin: 0; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l3, #555); border-radius: 7px; background: var(--dsw-alias-bg-module-platform, #29292c); color: var(--dsw-alias-label-primary, #eee); font-size: 13px; }
@@ -600,14 +654,27 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       name: 'settings.models.provider-card', id: 'chatgpt-codex', key: 'chatgpt-codex', locale: visibilityNs,
       inject: () => ({ send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
     }, Panel));
-    ctx.inject(['modelDirectories'], scope => scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
-      name: 'conversation.input.model.options', id: 'chatgpt-codex-fast',
-      inject: sessionId => ({ directory: scope.modelDirectories.directoryFor(sessionId).store, send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
-    }, FastMenu)));
-    ctx.inject(['modelDirectories'], scope => scope.slots.inject('conversation.composer.dock', () => scope.slots.register({
-      name: 'conversation.composer.dock', id: 'chatgpt-codex-quota', order: 2,
-      inject: sessionId => ({ directory: scope.modelDirectories.directoryFor(sessionId).store, send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
-    }, QuotaDock)));
+    ctx.inject(['modelDirectories'], scope => {
+      // Регистрирует индикатор лимитов в подвале активного чата и в строке новой сессии.
+      const registerQuota = name => scope.slots.inject(name, () => scope.slots.register({
+        name, id: 'chatgpt-codex-quota', order: 2,
+        inject: sessionId => ({ directory: scope.modelDirectories.directoryFor(sessionId).store, send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
+      }, QuotaDock));
+      scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
+        name: 'conversation.input.model.options', id: 'chatgpt-codex-fast',
+        inject: sessionId => {
+          const dir = scope.modelDirectories.directoryFor(sessionId);
+          return {
+            directory: dir.store,
+            selectModel: typeof dir.select === 'function' ? selection => dir.select(selection) : undefined,
+            send,
+            language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en'
+          };
+        }
+      }, FastMenu));
+      registerQuota('conversation.composer.dock');
+      registerQuota('conversation.hero.options');
+    });
   }
   // Тексты статусов не зависят от номера сборки DSH.
   function compatibilityLabel(report, language) {

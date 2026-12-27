@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 const MAX_AGE = 24 * 60 * 60 * 1000;
+// Разрешённые уровни рассуждения, сохраняемые в локальном кэше каталога моделей.
+const CACHE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
 
 // Сопоставляет кэш с аккаунтом, не сохраняя исходный идентификатор аккаунта.
 function accountKey(accountId) { return createHash('sha256').update(accountId).digest('hex'); }
@@ -23,7 +25,8 @@ export function createCatalogCache(file, now = Date.now) {
             && (model.context_window === undefined || (Number.isInteger(model.context_window) && model.context_window > 0))
             && (model.max_context_window === undefined || (Number.isInteger(model.max_context_window) && model.max_context_window > 0))
             && (model.input_modalities === undefined || (Array.isArray(model.input_modalities) && model.input_modalities.every(item => item === 'text' || item === 'image')))
-            && (model.supports_search_tool === undefined || typeof model.supports_search_tool === 'boolean'))) return null;
+            && (model.supports_search_tool === undefined || typeof model.supports_search_tool === 'boolean')
+            && (model.supported_reasoning_levels === undefined || (Array.isArray(model.supported_reasoning_levels) && model.supported_reasoning_levels.every(item => item && CACHE_EFFORTS.includes(item.effort)))))) return null;
         return { models: data.models, expiresAt: data.fetchedAt + MAX_AGE };
       } catch { return null; }
     },
@@ -35,7 +38,7 @@ export function createCatalogCache(file, now = Date.now) {
         const models = catalog.models.filter(model => model?.visibility === 'list' && typeof model.slug === 'string' && model.slug)
           .map(model => ({
             slug: model.slug, visibility: 'list',
-            ...(Array.isArray(model.supported_reasoning_levels) ? { supported_reasoning_levels: model.supported_reasoning_levels.filter(item => ['minimal','low','medium','high','xhigh','max'].includes(item?.effort)).map(item => ({ effort: item.effort })) } : {}),
+            ...(Array.isArray(model.supported_reasoning_levels) ? { supported_reasoning_levels: model.supported_reasoning_levels.filter(item => CACHE_EFFORTS.includes(item?.effort)).map(item => ({ effort: item.effort })) } : {}),
             ...(model.service_tiers || model.additional_speed_tiers ? { service_tiers: catalogRows({ models: [model] }, [])[0].tiers.map(id => ({ id })) } : {}),
             ...(typeof model.display_name === 'string' ? { display_name: model.display_name } : {}),
             ...(Number.isInteger(model.context_window) && model.context_window > 0 ? { context_window: model.context_window } : {}),

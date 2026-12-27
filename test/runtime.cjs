@@ -1,6 +1,7 @@
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { registerHooks } = require('node:module');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const assert = require('node:assert/strict');
 const runtime = path.join(path.dirname(process.execPath), 'resources', 'app.asar', 'dsh');
 
@@ -68,6 +69,11 @@ async function main() {
   };
   const plugin = await import(pathToFileURL(path.resolve(__dirname, '../index.js')));
   assert.deepEqual(plugin.Config({}).providers.get(), {});
+  // Пропускаем настройки через реальную схему DSH, а не только через тестовый объект.
+  const providerConfig = persistentBudget => plugin.Config({ providers: { 'chatgpt-codex': { persistentBudget } } }).providers.get()['chatgpt-codex'];
+  assert.equal(providerConfig(undefined).persistentBudget, undefined);
+  assert.throws(() => providerConfig({ budgetMinutes: 0 }));
+  assert.throws(() => providerConfig({ budgetMinutes: 120, refreshMinutes: -1 }));
   await plugin.apply(ctx, { providers: { get: () => configured } });
   assert.deepEqual(directory[0].settingsPath, ['providers', 'chatgpt-codex']);
   assert.equal(directory[0].displayName, 'ChatGPT - Codex');
@@ -115,7 +121,7 @@ async function main() {
   assert.equal(info.provider, 'chatgpt-codex');
   const astraInfo = await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra');
   assert.equal(astraInfo.context.contextWindow, 272000);
-  assert.deepEqual(astraInfo.reasoning.efforts.map(item => item.id), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(astraInfo.reasoning.efforts.map(item => item.id), ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
   const toggleOn = await routes.get('/api/chatgpt-codex/extended-context').fetch(new Request('http://localhost/api/chatgpt-codex/extended-context', { method: 'POST', body: JSON.stringify({ model: 'gpt-6.3-astra', enabled: true }) }));
   assert.equal(toggleOn.status, 200);
   assert.equal((await adapter.resolveModel('chatgpt-codex', 'gpt-6.3-astra')).context.contextWindow, 1000000);
@@ -173,6 +179,62 @@ async function main() {
     assert.deepEqual(await capture(), ['main', 128000]);
     assert.deepEqual(await capture({ maxTokens: 4096 }), ['main', 4096]);
     assert.deepEqual(await capture({ maxTokens: 16 }), ['main', 16]);
+    // У каждого параллельного вызова свой перехватчик кадра и контроллер отмены.
+    const captures = new AsyncLocalStorage();
+    globalThis[marker] = false;
+    globalThis[liveState] = undefined;
+    globalThis.WebSocket = class extends EventTarget {
+      constructor() { super(); this.readyState = 1; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+      send(data) {
+        const capture = captures.getStore();
+        capture.frame = JSON.parse(data);
+        capture.controller.abort();
+      }
+      close() { this.readyState = 3; }
+    };
+    // Снимает исходящий кадр реального PiAiAdapter для заданной сессии без обращения к серверу.
+    async function capturePersistent(sessionId, { direct = false, purpose, reasoningEffort = 'persistent' } = {}) {
+      const controller = new AbortController();
+      const capture = { controller };
+      const options = { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', sessionId, reasoningEffort, purpose, messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'Проверь задачу' }] }], signal: controller.signal, tools, toolHistory: {} };
+      if (!purpose) markAgentLoopRequest(options);
+      const source = direct ? adapter : await adapter.prepareCall(options.provider, options.model, options.signal);
+      await captures.run(capture, async () => {
+        for await (const chunk of source.stream(options)) if (!capture.frame && chunk.reason?.failure) assert.fail(chunk.reason.failure.code);
+      });
+      assert.equal(capture.frame?.type, 'response.create');
+      return capture.frame;
+    }
+    const persistentFrame = await capturePersistent('persistent-session');
+    assert.equal(persistentFrame.reasoning?.effort, 'disabled');
+    const instruction = frame => frame.input.find(item => item.role === 'developer' && typeof item.content === 'string' && item.content.includes('## Persistent Mode'))?.content;
+    assert.match(instruction(persistentFrame), /24-hour working budget .*every 12 hours/);
+    assert.match(instruction(persistentFrame), /The task deadline is /);
+    const providerSettings = configured['chatgpt-codex'];
+    providerSettings.persistentBudget = providerConfig({ budgetMinutes: 90, refreshMinutes: 30 }).persistentBudget;
+    const sessions = [];
+    const deadlineAt = Date.now() + 40 * 60000;
+    const remove = ctx.on('chatgpt-codex/persistent-budget', ({ sessionId, model }) => {
+      assert.equal(model, 'gpt-6.3-astra');
+      sessions.push(sessionId);
+      if (sessionId === 'child') return { budgetMinutes: 120, refreshMinutes: 0, deadlineAt };
+    });
+    const [child, lead] = await Promise.all([
+      capturePersistent('child').then(instruction), capturePersistent('lead', { direct: true }).then(instruction)
+    ]);
+    assert.match(child, /2-hour working budget/);
+    assert.match(child, /no automatic refresh/i);
+    assert.doesNotMatch(child, /24-hour|every 12 hours/);
+    assert(child.includes(new Date(deadlineAt).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'));
+    assert.match(lead, /90-minute working budget .*every 30 minutes/);
+    assert.equal(instruction(await capturePersistent('child', { direct: true })), child);
+    assert.equal(instruction(await capturePersistent('child', { purpose: 'session-title' })), undefined);
+    assert.equal(instruction(await capturePersistent('child', { reasoningEffort: 'high' })), undefined);
+    assert.deepEqual(sessions.sort(), ['child', 'child', 'lead']);
+    remove();
+    assert.match(instruction(await capturePersistent('child')), /90-minute working budget .*every 30 minutes/);
+    delete providerSettings.persistentBudget;
+    console.log('PASS: Persistent defaults, provider config, session override, deadline, bypass and removal');
     console.log('PASS: Codex response.create, 3834 messages, 121 additional_tools, output 128000, explicit limits and side calls');
   } finally {
     delete globalThis[marker];

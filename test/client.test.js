@@ -239,3 +239,61 @@ test('панель показывает ошибку каталога, неиз�
   assert.doesNotMatch(rendered, /"value":"ultrafast"/);
   assert.match(rendered, /Рассуждение по умолчанию model/);
 });
+
+test('индикатор лимитов регистрируется в подвале чата и в окне новой сессии, раскрываясь вниз или вверх по месту', () => {
+  let plugin;
+  const registrations = [];
+  const positions = [];
+  let rect = { top: 260, bottom: 288, right: 1100 };
+  let stateIndex = 0;
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, snapshot) => snapshot(),
+    useState: initial => [stateIndex++ === 0 ? { status: 'connected', fetchedAt: Date.now(), data: { weekly: { remainingPercent: 80 }, windows: [], resetsAvailable: null } } : stateIndex === 2 ? true : initial, value => { if (value && (value.top !== undefined || value.bottom !== undefined)) positions.push(value); }],
+    useRef: () => ({ current: { getBoundingClientRect: () => rect, querySelector: () => null } }),
+    useEffect() {},
+    useLayoutEffect(fn) { fn(); }
+  };
+  vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
+    document: { body: {}, hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {}, __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? react : name === 'react-dom' ? { createPortal: child => child } : { Tooltip: 'tooltip' }); } } }
+  });
+  const scope = {
+    modelDirectories: { directoryFor: () => ({ store: { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'chatgpt-codex' } }) }, select: async () => ({ ok: true }) }) },
+    slots: { inject: (_, fn) => fn(), register: (opts, component) => registrations.push({ opts, component }) }
+  };
+  plugin.apply({ effect() {}, slots: { inject() {} }, inject: (deps, fn) => deps.includes('modelDirectories') && fn(scope) });
+  assert.equal(registrations.some(item => item.opts.name === 'conversation.composer.dock' && item.opts.id === 'chatgpt-codex-quota'), true);
+  const heroReg = registrations.find(item => item.opts.name === 'conversation.hero.options' && item.opts.id === 'chatgpt-codex-quota');
+  assert.ok(heroReg);
+  const props = { directory: { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'chatgpt-codex' } }) }, send() {}, language: 'ru', settings: false };
+  heroReg.component(props).type(props);
+  assert.equal(positions[0].top, 296);
+  assert.equal(positions[0].bottom, undefined);
+  stateIndex = 0;
+  rect = { top: 740, bottom: 768, right: 1100 };
+  heroReg.component(props).type(props);
+  assert.equal(positions[1].bottom, 68);
+  assert.equal(positions[1].top, undefined);
+});
+
+test('таблица настроек показывает Persistent ∞ и кнопку переключения режима для Astra', () => {
+  const { tree, rendered } = renderCard('connected', true, {
+    configured: true,
+    reasoningDefaults: { 'gpt-6.3-astra': 'persistent' },
+    catalog: { source: 'network', fetchedAt: 1000, rows: [{ id: 'gpt-6.3-astra', supported: true, persistent: true, extendedContext: true, tiers: ['default', 'priority'], efforts: ['low', 'high', 'max', 'persistent'] }] }
+  });
+  assert.match(rendered, /Persistent ∞/);
+  // Разворачиваем компоненты кнопок в строке таблицы, чтобы проверить aria-checked и aria-label кнопки Persistent.
+  const findButton = node => !node || typeof node !== 'object' ? []
+    : Array.isArray(node) ? node.flatMap(findButton)
+    : typeof node.type === 'function' ? findButton(node.type({ ...(node.props ?? {}), children: node.children }))
+    : [
+      ...(node.type === 'button' && String(node.props?.className ?? '').includes('dsh-codex-persistent') ? [node] : []),
+      ...(Array.isArray(node.children) ? node.children.flatMap(findButton) : [])
+    ];
+  const persistentButtons = findButton(tree);
+  assert.equal(persistentButtons.length, 1);
+  assert.equal(persistentButtons[0].props['aria-label'], 'Persistent режим gpt-6.3-astra');
+  assert.equal(persistentButtons[0].props['aria-checked'], true);
+});

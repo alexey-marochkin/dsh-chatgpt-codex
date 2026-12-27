@@ -17,11 +17,22 @@ import { createQuota } from './quota.js';
 import { createResets } from './resets.js';
 import { createCatalogCache } from './catalog-cache.js';
 import { createResetWarnings } from './reset-warnings.js';
-import { withExperimentalModels, catalogRows, speedProvider, billionContextActive } from './catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget, MAX_PERSISTENT_MINUTES } from './catalog.js';
 
 export const name = 'chatgpt-codex';
 export const inject = ['llm', 'credentials', 'connection', 'settings'];
-export const Config = z.object({ providers: z.dict(z.object({ speeds: z.dict(z.string()).default({}), reasoningDefaults: z.dict(z.string()).default({}), extendedContext: z.dict(z.boolean()).default({}), modelVisibility: z.dict(z.boolean()).default({}) })).default({}).volatile() });
+export const Config = z.object({
+  providers: z.dict(z.object({
+    speeds: z.dict(z.string()).default({}),
+    reasoningDefaults: z.dict(z.string()).default({}),
+    extendedContext: z.dict(z.boolean()).default({}),
+    modelVisibility: z.dict(z.boolean()).default({}),
+    persistentBudget: z.object({
+      budgetMinutes: z.natural().min(1).max(MAX_PERSISTENT_MINUTES),
+      refreshMinutes: z.natural().max(MAX_PERSISTENT_MINUTES)
+    }).default(undefined)
+  })).default({}).volatile()
+});
 const ROUTE = 'chatgpt-codex';
 const TITLE = 'ChatGPT - Codex';
 
@@ -30,6 +41,14 @@ export async function apply(ctx, config) {
   const journal = createJournal(ctx.logger, ctx.get('dshHomePath')?.('logs', 'dsh.log'));
   ctx.on('dispose', () => journal.flush());
   const settingsNs = ctx.fiber?.entry?.options.id ?? ROUTE;
+  // Отсчёт ведётся отдельно для каждого активного агента, в том числе у параллельных субагентов.
+  const persistentBudgets = new Map();
+  ctx.on('agent/disposed', ({ agent }) => { persistentBudgets.delete(agent.id); });
+  // Внешний плагин задаёт всю политику сессии без изменения общих настроек провайдера.
+  function persistentBudget(sessionId, model) {
+    const policy = sessionId ? ctx.bail('chatgpt-codex/persistent-budget', { sessionId, model }) : undefined;
+    return resolvePersistentBudget(persistentBudgets, sessionId, policy ?? config.providers.get()[ROUTE]?.persistentBudget ?? {});
+  }
   // После проекции файлов и смены провайдера DSH копирует запрос и теряет метку WeakSet.
   // Сопоставляем копию по сигналу шага, сессии и снимку инструментов, не сохраняя сообщения.
   const loopCalls = new WeakMap();
@@ -45,19 +64,29 @@ export async function apply(ctx, config) {
     const call = loopCalls.get(options.signal);
     const main = !options.purpose && (llmApi.isAgentLoopRequest?.(options) ||
       (call && call.id === options.sessionId && call.history === options.toolHistory));
-    const routed = { ...options, reasoningEffort: options.reasoningEffort ?? reasoningDefault(model), provider: 'openai-codex' };
-    if (main && options.sessionId && billionContextActive()) {
-      return mainStream(routed, dispatch);
-    }
-    return dispatch(routed);
+    const rawEffort = options.reasoningEffort ?? reasoningDefault(model);
+    const persistent = !options.purpose && rawEffort === 'persistent' && supportsPersistentModel(model);
+    const routed = { ...options, reasoningEffort: rawEffort === 'persistent' ? undefined : rawEffort, provider: 'openai-codex' };
+    const needContext = (main && options.sessionId && billionContextActive()) || persistent;
+    if (!needContext) return dispatch(routed);
+    const budget = persistent ? persistentBudget(options.sessionId, model) : null;
+    const result = dispatch(routed);
+    if (!result || typeof result[Symbol.asyncIterator] !== 'function') return result;
+    const context = {
+      sessionId: main && options.sessionId ? options.sessionId : undefined,
+      main: Boolean(main && options.sessionId),
+      persistent: budget
+    };
+    return wrappedStream(result, context);
   }
-  const mainCalls = new AsyncLocalStorage();
-  // Адаптер готовит заголовки при первом чтении потока, а не при создании итератора.
-  async function* mainStream(options, dispatch) {
-    const iterator = dispatch(options)[Symbol.asyncIterator]();
+  // Хранит служебный контекст текущего шага (основной поток и persistent-бюджет) через асинхронный стек.
+  const callContext = new AsyncLocalStorage();
+  // Адаптер готовит заголовки и тело запроса при первом чтении потока, а не при создании итератора.
+  async function* wrappedStream(stream, context) {
+    const iterator = stream[Symbol.asyncIterator]();
     try {
       while (true) {
-        const item = await mainCalls.run(options.sessionId, () => iterator.next());
+        const item = await callContext.run(context, () => iterator.next());
         if (item.done) return;
         yield item.value;
       }
@@ -145,8 +174,8 @@ export async function apply(ctx, config) {
       provider: 'openai-codex', displayName: TITLE, piProvider: { ...speedProvider(provider, id => {
         const selected = config.providers.get()[ROUTE]?.speeds?.[id] ?? 'default';
         return diagnostics.rows.find(row => row.id === id)?.tiers.includes(selected) ? selected : 'default';
-      }), getModels: () => available, getAllModels: () => available },
-      modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 300000,
+      }, () => callContext.getStore()?.persistent ?? null), getModels: () => available, getAllModels: () => available },
+      modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 1800000,
       ...imageProfile
     }]]);
     compatibility = inspectAdapter(inner, available);
@@ -156,7 +185,8 @@ export async function apply(ctx, config) {
   const inner = new PiAiAdapter({
     profiles: () => profiles, auth: { credentials }, resolveApiKey: async () => undefined,
     prepareHeaders(request, headers) {
-      if (request.sessionId && !request.purpose && mainCalls.getStore() === request.sessionId) {
+      const store = callContext.getStore();
+      if (request.sessionId && !request.purpose && store?.main && store.sessionId === request.sessionId) {
         headers.set('x-bili-plugin-agent', 'main');
       }
       return headers;
@@ -220,12 +250,20 @@ export async function apply(ctx, config) {
     return diagnostics.rows.find(row => row.id === id)?.efforts.includes(level) ? level : undefined;
   }
 
-  // Сообщает селектору DSH тот же уровень по умолчанию, который применяется к запросам.
+  // Проверяет по текущему каталогу, поддерживает ли модель автономный persistent режим.
+  function supportsPersistentModel(id) {
+    return Boolean(diagnostics.rows.find(row => row.id === id)?.persistent);
+  }
+
+  // Сообщает селектору DSH уровень Persistent ∞ и настройку уровня по умолчанию для запросов.
   function modelInfo(model) {
     const defaultEffort = reasoningDefault(model.id);
     const info = { ...model, provider: ROUTE };
-    if (defaultEffort && model.reasoning?.efforts?.some(effort => effort.id === defaultEffort)) {
-      info.reasoning = { ...model.reasoning, defaultEffort };
+    if (supportsPersistentModel(model.id) && info.reasoning?.efforts && !info.reasoning.efforts.some(effort => effort.id === 'persistent')) {
+      info.reasoning = { ...info.reasoning, efforts: [...info.reasoning.efforts, { id: 'persistent', name: 'Persistent ∞' }] };
+    }
+    if (defaultEffort && info.reasoning?.efforts?.some(effort => effort.id === defaultEffort)) {
+      info.reasoning = { ...info.reasoning, defaultEffort };
     }
     return info;
   }
@@ -297,6 +335,7 @@ export async function apply(ctx, config) {
   function startLogin() {
     if (attempt) throw new Error('LOGIN_BUSY');
     catalogRevision++;
+    persistentBudgets.clear();
     const controller = new AbortController();
     const operationId = randomUUID();
     journal.write('info', 'login.started', { operationId });
@@ -423,6 +462,7 @@ export async function apply(ctx, config) {
       if (action === 'cancel') await cancel();
       if (action === 'logout') {
         catalogRevision++;
+        persistentBudgets.clear();
         await cancel();
         await resets.cancel();
         await loading?.catch(() => {});

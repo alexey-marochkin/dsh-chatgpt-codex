@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { imageProfile, inspectAdapter } from '../adapter-contract.js';
-import { withExperimentalModels, catalogRows, speedProvider, billionContextActive } from '../catalog.js';
+import { withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget } from '../catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,14 +19,14 @@ async function setup(savedLimits = false) {
   const provider = { getModels: () => [], auth: { oauth: { login: () => { logins++; return new Promise((resolve, fail) => { finish = resolve; reject = fail; }); } } } };
   const context = {
     imageProfile, inspectAdapter, AsyncLocalStorage, llmApi: {},
-    withExperimentalModels, catalogRows, speedProvider, billionContextActive, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID, AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response,
+    withExperimentalModels, catalogRows, speedProvider, billionContextActive, resolvePersistentBudget, credentialStore, selectModels, beginLogin, createCatalogCache, createResetWarnings, randomUUID, AbortController, AbortSignal, setTimeout, clearTimeout, URL, Response,
     credentialKey: (provider, key) => `${provider}/${key}`,
     openaiCodexProvider: () => provider, createQuota: async () => quota, createResets: () => ({ cancel: async () => {} }),
     createModels: () => ({ setProvider() {}, getAuth: async () => ({ auth: { apiKey: 'model-token' } }) }),
     attributionHeaders: () => ({}), fetch: async () => Response.json({ models: [] }),
     LlmAdapter: class {}, PiAiAdapter: class {}, createJournal: () => ({ write() {}, flush() {} }), settingsDiagnostic: () => 'error'
   };
-  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export const Config =.*;\r?\n/gm, '').replace(/export /g, '');
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export const Config =[\s\S]*?;\r?\n/m, '').replace(/export /g, '');
   vm.runInNewContext(source + '\nthis.run = apply;', context);
   await context.run({
     get() {}, on() {}, emit() {}, effect() {}, inject() {},

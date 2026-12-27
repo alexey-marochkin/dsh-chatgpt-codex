@@ -28,10 +28,16 @@ function fixture() {
   });
   const scope = {slots:{inject: (_,fn) => fn(), register: (opts,component) => { if(opts.name === 'conversation.input.model.options') menu=component; }}};
   plugin.apply({effect(){},slots:{inject(){}},inject: (deps,fn) => deps.includes('modelDirectories') && fn(scope)});
-  const props = {directory:{getSnapshot:()=>({current})},send,language:'ru',locked:false,reportFailure:assert.fail};
+  const selections = [];
+  const props = {
+    directory:{getSnapshot:()=>({current})},
+    selectModel: async selection => { selections.push({ ...selection }); current = { ...selection }; return { ok: true }; },
+    send,language:'ru',locked:false,reportFailure:assert.fail
+  };
   const control = menu(props);
   const render = (extra={}) => { index=refIndex=0; return control.type({...control.props,...extra}); };
-  return {data,calls,effects,render,menu,props,setCurrent: value => {current=value;}};
+  const renderCurrent = (extra={}) => { index=refIndex=0; const next = menu(props); return next ? next.type({...next.props,...extra}) : null; };
+  return {data,calls,selections,effects,render,renderCurrent,menu,props,setCurrent: value => {current=value;}};
 }
 
 test('молния меню скрыта для чужого провайдера и недоступного Fast', async () => {
@@ -92,4 +98,27 @@ test('меню модели в чате позволяет переключат�
   const call = f.calls.find(c => c.action === 'extended-context');
   assert.equal(call.body.model, 'gpt-6.3-astra');
   assert.equal(call.body.enabled, true);
+});
+
+test('меню модели позволяет включать и выключать Persistent (∞) для GPT-6.3-Astra', async () => {
+  const f = fixture();
+  f.data.catalog.rows = [{ id: 'gpt-6.3-astra', supported: true, extendedContext: true, persistent: true, tiers: ['default', 'priority'], efforts: ['low', 'high', 'max', 'persistent'] }];
+  f.setCurrent({ provider: 'chatgpt-codex', model: 'gpt-6.3-astra', reasoningEffort: 'high' });
+  f.renderCurrent(); f.effects[0](); await new Promise(resolve => setImmediate(resolve));
+  let group = f.renderCurrent();
+  assert.equal(group.children.length, 3);
+  let persistentToggle = group.children[2].children[1];
+  let button = persistentToggle.type(persistentToggle.props).children[0];
+  assert.equal(button.props.role, 'switch');
+  assert.equal(button.props['aria-checked'], false);
+  assert.equal(button.props.className, 'dsh-codex-persistent');
+  await button.props.onClick();
+  assert.deepEqual(f.selections[0], { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' });
+  group = f.renderCurrent();
+  persistentToggle = group.children[2].children[1];
+  button = persistentToggle.type(persistentToggle.props).children[0];
+  assert.equal(button.props['aria-checked'], true);
+  assert.equal(button.props.className, 'dsh-codex-persistent dsh-codex-persistent-on');
+  await button.props.onClick();
+  assert.deepEqual(f.selections[1], { provider: 'chatgpt-codex', model: 'gpt-6.3-astra', reasoningEffort: 'high' });
 });
