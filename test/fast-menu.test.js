@@ -5,12 +5,12 @@ import vm from 'node:vm';
 
 // Монтирует вкладку меню через публичный слот и управляет ответами сервера без настоящего аккаунта.
 function fixture() {
-  let plugin, menu, index = 0, refIndex = 0;
+  let plugin, menu, index = 0, refIndex = 0, injectUI, registrations = 0, subscribeUI;
   const states = [], refs = [], effects = [], calls = [];
   let current = { provider: 'chatgpt-codex', model: 'model' };
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
-    useSyncExternalStore: (_, snapshot) => snapshot(),
+    useSyncExternalStore: (subscribe, snapshot) => { subscribeUI ??= subscribe; return snapshot(); },
     useState(initial) { const i = index++; if (!(i in states)) states[i] = initial; return [states[i], value => { states[i] = value; }]; },
     useRef(initial) { return refs[refIndex++] ??= {current:initial}; },
     useEffect(fn) { effects.push(fn); }
@@ -26,8 +26,19 @@ function fixture() {
     setTimeout: () => 1, clearTimeout() {},
     window:{__ModuleLoader__:{load: entry => { plugin = entry.factory(name => name === 'react' ? react : {Tooltip:'tooltip'}); }}}
   });
-  const scope = {slots:{inject: (_,fn) => fn(), register: (opts,component) => { if(opts.name === 'conversation.input.model.options') menu=component; }}};
-  plugin.apply({effect(){},slots:{inject(){}},inject: (deps,fn) => deps.includes('modelDirectories') && fn(scope)});
+  const scope = {slots:{inject: (_,fn) => fn(), register: (opts,component) => {
+    if(opts.name === 'conversation.input.model.options') { menu=component; registrations++; }
+  }}};
+  plugin.apply({effect(){},slots:{inject(){}},inject(deps,fn) {
+    if (deps.includes('modelDirectories')) fn(scope);
+    if (deps.includes('devosUI')) injectUI = fn;
+  }});
+  // Имитирует подключение и снятие клиентского сервиса Cordis.
+  function mountUI(devosUI) {
+    let dispose;
+    injectUI({devosUI, effect(fn) { dispose = fn(); }});
+    return dispose;
+  }
   const selections = [];
   const props = {
     directory:{getSnapshot:()=>({current})},
@@ -37,8 +48,53 @@ function fixture() {
   const control = menu(props);
   const render = (extra={}) => { index=refIndex=0; return control.type({...control.props,...extra}); };
   const renderCurrent = (extra={}) => { index=refIndex=0; const next = menu(props); return next ? next.type({...next.props,...extra}) : null; };
-  return {data,calls,selections,effects,render,renderCurrent,menu,props,setCurrent: value => {current=value;}};
+  return {data,calls,selections,effects,render,renderCurrent,menu,props,mountUI,subscribeUI,registrations:()=>registrations,setCurrent: value => {current=value;}};
 }
+
+test('DevOS UI: единое меню параметров, сохранение настроек и живая выгрузка без повторного слота', async () => {
+  const f = fixture();
+  const model = 'gpt-6.3-astra';
+  f.data.catalog.rows = [{id:model,supported:true,extendedContext:true,persistent:true,tiers:['default','priority'],efforts:['high','persistent']}];
+  f.setCurrent({provider:'chatgpt-codex',model,reasoningEffort:'high'});
+  f.renderCurrent(); f.effects[0](); await new Promise(resolve=>setImmediate(resolve));
+  const Menu = () => null;
+  let refreshes = 0;
+  const unsubscribe = f.subscribeUI(() => refreshes++);
+  f.mountUI({version:2,Menu});
+  f.mountUI({version:1});
+  assert.equal(refreshes, 0);
+  assert.equal(f.renderCurrent().children.length,3);
+  const dispose = f.mountUI({version:1,Menu});
+  assert.equal(refreshes, 1);
+  const view = f.renderCurrent();
+  assert.equal(view.type, Menu);
+  assert.equal(view.props.reportFailure, f.props.reportFailure);
+  assert.equal(view.props.label, 'Codex');
+  assert.equal(view.props.items.length,3);
+  assert(view.props.items.every(item=>item.kind==='switch' && item.hint && !item.checked));
+  const items = (props) => f.renderCurrent(props).props.items;
+  await items({locked:true})[0].onChange(true);
+  assert.equal(f.calls.length,1);
+  await items()[0].onChange(true);
+  await items()[1].onChange(true);
+  await items()[2].onChange(true);
+  assert.equal(f.data.speeds[model],'priority');
+  assert.equal(f.data.extendedContext[model],true);
+  assert.equal(f.selections[0].reasoningEffort,'persistent');
+  assert(items().every(item=>item.checked));
+  await items()[2].onChange(false);
+  assert.equal(f.selections[1].reasoningEffort,'high');
+  const unload = f.mountUI({version:1,Menu});
+  dispose();
+  assert.equal(f.renderCurrent().type, Menu);
+  unload();
+  assert.equal(refreshes, 3);
+  assert.equal(f.renderCurrent().children.length,3);
+  unsubscribe();
+  f.mountUI({version:1,Menu})();
+  assert.equal(refreshes, 3);
+  assert.equal(f.registrations(),1);
+});
 
 test('молния меню скрыта для чужого провайдера и недоступного Fast', async () => {
   const f=fixture();

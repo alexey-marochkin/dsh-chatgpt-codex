@@ -31,9 +31,16 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     return selection.current?.provider === 'chatgpt-codex' ? h(QuotaPanel, { send, language }) : null;
   }
 
+  // Одни и те же предупреждения об оплате для меню и кнопок настроек.
+  const hints = {
+    fast: language => language === 'ru' ? 'Fast: ускоренная обработка с повышенным расходом квоты. Не меняет уровень рассуждения. Настройка этой модели общая для чатов.' : 'Fast: accelerated processing with increased quota usage. Does not change reasoning effort. Shared across chats for this model.',
+    context: language => language === 'ru' ? '1M: расширенное контекстное окно до 1 млн токенов. Длинные диалоги быстрее расходуют лимит подписки. Настройка этой модели общая для чатов.' : '1M: extended context window up to 1M tokens. Long conversations use plan limits faster. Shared across chats for this model.',
+    persistent: language => language === 'ru' ? 'Persistent (∞): длительная автономная работа с самопроверкой и продолжением до достижения цели. Быстрее расходует лимит подписки.' : 'Persistent (∞): extended autonomous reasoning with self-verification until the goal is complete. Uses plan limits faster.'
+  };
+
   // Использует готовую иконку Lucide Zap (ISC); заливка молнии показывает состояние ускорения.
   function FastButton({ enabled, disabled, onClick, model, language }) {
-    const hint = language === 'ru' ? 'Fast: ускоренная обработка с повышенным расходом квоты. Не меняет уровень рассуждения. Настройка этой модели общая для чатов.' : 'Fast: accelerated processing with increased quota usage. Does not change reasoning effort. Shared across chats for this model.';
+    const hint = hints.fast(language);
     return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-fast', role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Ускорение ' : 'Acceleration ') + model, disabled, onClick, title: hint },
       h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: enabled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
         h('path', { d: 'M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z' }))));
@@ -41,24 +48,41 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
 
   // Переключает расширенное окно контекста (1M токенов) для поддерживающих его моделей подписки.
   function ContextButton({ enabled, disabled, onClick, model, language }) {
-    const hint = language === 'ru' ? '1M: расширенное контекстное окно до 1 млн токенов. Длинные диалоги быстрее расходуют лимит подписки. Настройка этой модели общая для чатов.' : '1M: extended context window up to 1M tokens. Long conversations use plan limits faster. Shared across chats for this model.';
+    const hint = hints.context(language);
     return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-1m' + (enabled ? ' dsh-codex-1m-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Контекст 1M ' : '1M context ') + model, disabled, onClick, title: hint }, '1M'));
   }
 
   // Переключает автономный режим Persistent (∞); бюджет времени определяет адаптер.
   function PersistentButton({ enabled, disabled, onClick, model, language }) {
-    const hint = language === 'ru' ? 'Persistent (∞): длительная автономная работа с самопроверкой и продолжением до достижения цели. Быстрее расходует лимит подписки.' : 'Persistent (∞): extended autonomous reasoning with self-verification until the goal is complete. Uses plan limits faster.';
+    const hint = hints.persistent(language);
     return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-persistent' + (enabled ? ' dsh-codex-persistent-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Persistent режим ' : 'Persistent mode ') + model, disabled, onClick, title: hint }, '∞'));
   }
 
-  // Ограничивает переключатель выбранной моделью нашего поставщика; смена модели пересоздаёт состояние.
-  function FastMenu({ directory, ...props }) {
-    const state = React.useSyncExternalStore(callback => directory.subscribe(callback), () => directory.getSnapshot());
-    return state.current?.provider === 'chatgpt-codex' ? h(FastMenuControl, { ...props, key: state.current.model, model: state.current.model, currentEffort: state.current.reasoningEffort }) : null;
+  // Переключает представление в одном слоте, не теряя состояние при перезагрузке DevOS UI.
+  function createFastMenu(ctx) {
+    let active;
+    const listeners = new Set();
+    const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+    const snapshot = () => active?.Menu;
+    const publish = entry => { active = entry; for (const fn of listeners) fn(); };
+    ctx.inject(['devosUI'], scope => {
+      const ui = scope.devosUI;
+      if (ui?.version !== 1 || typeof ui.Menu !== 'function') return;
+      scope.effect(() => {
+        const entry = { Menu: ui.Menu };
+        publish(entry);
+        return () => { if (entry === active) publish(undefined); };
+      });
+    });
+    return function FastMenu({ directory, ...props }) {
+      const Menu = React.useSyncExternalStore(subscribe, snapshot);
+      const state = React.useSyncExternalStore(callback => directory.subscribe(callback), () => directory.getSnapshot());
+      return state.current?.provider === 'chatgpt-codex' ? h(FastMenuControl, { ...props, Menu, key: state.current.model, model: state.current.model, currentEffort: state.current.reasoningEffort }) : null;
+    };
   }
 
   // Читает и сохраняет те же режимы, что в настройках; устаревшие ответы после смены модели игнорируются.
-  function FastMenuControl({ model, currentEffort, selectModel, send, language, locked, reportFailure }) {
+  function FastMenuControl({ Menu, model, currentEffort, selectModel, send, language, locked, reportFailure }) {
     const [state, setState] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
     const alive = React.useRef(false);
@@ -124,10 +148,21 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
         if (alive.current) setBusy(false);
       }
     }
-    const fastRow = tier ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Ускорение Codex' : 'Codex acceleration'), h(FastButton, { enabled, disabled: locked || busy, onClick: () => change('speed', { model, tier: enabled ? 'default' : tier }, 'Не удалось изменить ускорение Codex.', 'Could not change Codex acceleration.'), model, language })) : null;
-    const contextRow = canExtend ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Контекст 1M' : '1M context'), h(ContextButton, { enabled: contextEnabled, disabled: locked || busy, onClick: () => change('extended-context', { model, enabled: !contextEnabled }, 'Не удалось изменить размер контекста.', 'Could not change context window.'), model, language })) : null;
-    const persistentRow = canPersistent ? h('div', { className: 'dsh-codex-fast-menu' }, h('span', null, language === 'ru' ? 'Режим Persistent' : 'Persistent mode'), h(PersistentButton, { enabled: persistentEnabled, disabled: locked || busy, onClick: togglePersistent, model, language })) : null;
-    const rows = [fastRow, contextRow, persistentRow].filter(Boolean);
+    const items = [];
+    // Провайдер определяет доступные действия и их область, библиотека отвечает только за отображение.
+    function add(id, ru, en, checked, onChange) {
+      items.push({ id, label: language === 'ru' ? ru : en, hint: hints[id](language), kind: 'switch', checked,
+        disabled: locked || busy, onChange: next => { if (next !== checked) return onChange(next); } });
+    }
+    if (tier) add('fast', 'Ускорение Codex', 'Codex acceleration', enabled, next =>
+      change('speed', { model, tier: next ? tier : 'default' }, 'Не удалось изменить ускорение Codex.', 'Could not change Codex acceleration.'));
+    if (canExtend) add('context', 'Контекст 1M', '1M context', contextEnabled, next =>
+      change('extended-context', { model, enabled: next }, 'Не удалось изменить размер контекста.', 'Could not change context window.'));
+    if (canPersistent) add('persistent', 'Режим Persistent', 'Persistent mode', persistentEnabled, togglePersistent);
+    if (Menu) return h(Menu, { label: 'Codex', items, locked: locked || busy, reportFailure });
+    const buttons = { fast: FastButton, context: ContextButton, persistent: PersistentButton };
+    const rows = items.map(item => h('div', { key: item.id, className: 'dsh-codex-fast-menu' }, h('span', null, item.label),
+      h(buttons[item.id], { enabled: item.checked, disabled: item.disabled, onClick: () => item.onChange(!item.checked), model, language })));
     return rows.length > 1 ? h('div', { className: 'dsh-codex-options-group' }, ...rows) : (rows[0] ?? null);
   }
 
@@ -654,6 +689,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       name: 'settings.models.provider-card', id: 'chatgpt-codex', key: 'chatgpt-codex', locale: visibilityNs,
       inject: () => ({ send, language: (document.documentElement.lang || navigator.language).startsWith('ru') ? 'ru' : 'en' })
     }, Panel));
+    const FastMenu = createFastMenu(ctx);
     ctx.inject(['modelDirectories'], scope => {
       // Регистрирует индикатор лимитов в подвале активного чата и в строке новой сессии.
       const registerQuota = name => scope.slots.inject(name, () => scope.slots.register({
