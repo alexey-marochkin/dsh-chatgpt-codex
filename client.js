@@ -58,6 +58,12 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     return h(Tooltip, { label: hint, side: 'top', delayMs: 200 }, h('button', { type: 'button', className: 'dsh-codex-persistent' + (enabled ? ' dsh-codex-persistent-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': (language === 'ru' ? 'Persistent режим ' : 'Persistent mode ') + model, disabled, onClick, title: hint }, '∞'));
   }
 
+  // Порядок фиксированных уровней совпадает с каталогом провайдера; Persistent — отдельный режим.
+  const effortLabels = {
+    ru: { minimal: 'Минимальный', low: 'Низкий', medium: 'Средний', high: 'Высокий', xhigh: 'Очень высокий', max: 'Максимальный' },
+    en: { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' }
+  };
+
   // Переключает представление в одном слоте, не теряя состояние при перезагрузке DevOS UI.
   function createFastMenu(ctx) {
     let active;
@@ -107,11 +113,12 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     const tier = row?.tiers.includes('priority') ? 'priority' : row?.tiers.includes('fast') ? 'fast' : null;
     const canExtend = Boolean(row?.extendedContext);
     const canPersistent = Boolean(row?.persistent || row?.efforts?.includes('persistent'));
-    if ((!tier && !canExtend && !canPersistent) || !state?.hasCredential || !state.configured) return null;
+    if (!row || !state?.hasCredential || !state.configured) return null;
     const enabled = ['priority', 'fast'].includes(state.speeds?.[model]);
     const contextEnabled = Boolean(state.extendedContext?.[model]);
     const defaultEffort = row?.efforts?.includes(state.reasoningDefaults?.[model]) ? state.reasoningDefaults[model] : undefined;
-    const persistentEnabled = canPersistent && (currentEffort ?? defaultEffort) === 'persistent';
+    const effort = currentEffort ?? defaultEffort;
+    const persistentEnabled = canPersistent && effort === 'persistent';
     // Меняет только явно выбранную модель, не отправляя запрос генерации и не меняя рассуждение.
     async function change(action, payload, messageRu, messageEn) {
       if (locked || changing.current) return;
@@ -122,33 +129,42 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
       catch { if (alive.current) reportFailure(language === 'ru' ? messageRu : messageEn); }
       finally { changing.current = false; if (alive.current) setBusy(false); }
     }
-    // Переключает уровень рассуждения сессии в Persistent (∞) и возвращает прежний уровень при выключении.
-    async function togglePersistent() {
+    // Уровень меняется через тот же каталог текущей сессии, что и в штатном меню DSH.
+    async function selectEffort(nextEffort, failure) {
       if (locked || changing.current) return;
-      if (typeof selectModel !== 'function') {
-        await change('reasoning-default', { model, tier: persistentEnabled ? 'default' : 'persistent' }, 'Не удалось изменить Persistent режим.', 'Could not change Persistent mode.');
-        return;
-      }
       changing.current = true;
       setBusy(true);
       try {
-        let nextEffort;
-        if (persistentEnabled) {
-          const fallback = row.efforts?.includes('high') ? 'high' : row.efforts?.find(item => item !== 'persistent');
-          nextEffort = defaultEffort === 'persistent' ? (prevEffortRef.current ?? fallback) : prevEffortRef.current;
-        } else {
-          nextEffort = 'persistent';
-        }
         const result = await selectModel({ provider: 'chatgpt-codex', model, ...(nextEffort ? { reasoningEffort: nextEffort } : {}) });
-        if (result?.ok === false && alive.current) reportFailure(language === 'ru' ? 'Не удалось изменить Persistent режим.' : 'Could not change Persistent mode.');
+        if (result?.ok === false && alive.current) reportFailure(failure);
       } catch {
-        if (alive.current) reportFailure(language === 'ru' ? 'Не удалось изменить Persistent режим.' : 'Could not change Persistent mode.');
+        if (alive.current) reportFailure(failure);
       } finally {
         changing.current = false;
         if (alive.current) setBusy(false);
       }
     }
+    // При выключении Persistent восстанавливаем предыдущее значение рассуждения.
+    function togglePersistent() {
+      if (typeof selectModel !== 'function') {
+        return change('reasoning-default', { model, tier: persistentEnabled ? 'default' : 'persistent' }, 'Не удалось изменить Persistent режим.', 'Could not change Persistent mode.');
+      }
+      const fallback = row.efforts?.includes('high') ? 'high' : row.efforts?.find(item => item !== 'persistent');
+      const previous = defaultEffort === 'persistent' ? (prevEffortRef.current ?? fallback) : prevEffortRef.current;
+      return selectEffort(persistentEnabled ? previous : 'persistent', language === 'ru' ? 'Не удалось изменить Persistent режим.' : 'Could not change Persistent mode.');
+    }
     const items = [];
+    if (Menu && typeof selectModel === 'function' && !persistentEnabled && Array.isArray(row.efforts)) {
+      const options = Object.entries(effortLabels[language] ?? effortLabels.en)
+        .filter(([value]) => row.efforts.includes(value)).map(([value, label]) => ({ value, label }));
+      if (options.length > 1 && options.some(item => item.value === effort)) {
+        items.push({ id: 'effort', kind: 'slider', label: language === 'ru' ? 'Уровень рассуждений' : 'Reasoning effort',
+          value: effort, options, disabled: locked || busy, onChange: next => {
+            if (next === effort || !options.some(item => item.value === next)) return;
+            return selectEffort(next, language === 'ru' ? 'Не удалось изменить уровень рассуждений.' : 'Could not change reasoning effort.');
+          } });
+      }
+    }
     // Провайдер определяет доступные действия и их область, библиотека отвечает только за отображение.
     function add(id, ru, en, checked, onChange) {
       items.push({ id, label: language === 'ru' ? ru : en, hint: hints[id](language), kind: 'switch', checked,
@@ -159,6 +175,7 @@ window.__ModuleLoader__.load({ id: '@devos-dsh/dsh-chatgpt-codex', factory: requ
     if (canExtend) add('context', 'Контекст 1M', '1M context', contextEnabled, next =>
       change('extended-context', { model, enabled: next }, 'Не удалось изменить размер контекста.', 'Could not change context window.'));
     if (canPersistent) add('persistent', 'Режим Persistent', 'Persistent mode', persistentEnabled, togglePersistent);
+    if (!items.length) return null;
     if (Menu) return h(Menu, { label: 'Codex', items, locked: locked || busy, reportFailure });
     const buttons = { fast: FastButton, context: ContextButton, persistent: PersistentButton };
     const rows = items.map(item => h('div', { key: item.id, className: 'dsh-codex-fast-menu' }, h('span', null, item.label),

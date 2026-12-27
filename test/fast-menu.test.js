@@ -96,6 +96,36 @@ test('DevOS UI: единое меню параметров, сохранение
   assert.equal(f.registrations(),1);
 });
 
+test('DevOS UI: ползунок выбирает только реальные уровни текущей модели и не меняет настройки провайдера', async () => {
+  const f = fixture();
+  f.data.catalog.rows[0].efforts = ['low', 'medium', 'high', 'persistent', 'high', 'other'];
+  f.mountUI({version:1, Menu: () => null});
+  f.renderCurrent(); f.effects[0](); await new Promise(resolve=>setImmediate(resolve));
+  const slider = extra => f.renderCurrent(extra)?.props.items.find(item => item.kind === 'slider');
+  assert.equal(slider(), undefined);
+  f.data.reasoningDefaults = {model:'medium'};
+  f.effects[0](); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(slider().value, 'medium');
+  assert.equal(slider().options.map(option => option.value).join(','), 'low,medium,high');
+  assert.equal(slider().options[1].label, 'Средний');
+  assert.equal(slider({language:'en'}).options[1].label, 'Medium');
+  assert.equal(slider({selectModel:undefined}), undefined);
+  assert.equal(slider({currentEffort:'other'}), undefined);
+  assert.equal(slider({currentEffort:'persistent'}), undefined);
+  await slider({locked:true}).onChange('high');
+  await slider().onChange('max');
+  await slider().onChange('persistent');
+  await slider().onChange('medium');
+  assert.equal(f.selections.length, 0);
+  await slider().onChange('high');
+  assert.deepEqual(f.selections, [{provider:'chatgpt-codex',model:'model',reasoningEffort:'high'}]);
+  assert.equal(slider().value, 'high');
+  assert.equal(f.data.reasoningDefaults.model, 'medium');
+  f.data.catalog.rows[0].efforts = ['high', 'high', 'persistent'];
+  f.effects[0](); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(slider(), undefined);
+});
+
 test('молния меню скрыта для чужого провайдера и недоступного Fast', async () => {
   const f=fixture();
   f.setCurrent({provider:'deepseek',model:'model'});
