@@ -20,19 +20,6 @@ export function replayMessages(messages, model, account, legacyAccount, onReject
   });
   return messages.map(message => {
     const source = message.source;
-    // В контрольной точке DSH старые ответы процитированы от роли user. Их якоря
-    // не задают границу нового поколения Billion Context. Меняем только копию для отправки.
-    if (message.role === 'user' && source?.kind === 'compact-checkpoint') {
-      let changed = false;
-      const content = message.content.map(block => {
-        if (block.type !== 'text' || !block.text.includes('\x3cbili-anchor ')) return block;
-        const text = block.text.replace(/\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e/g, '');
-        if (text === block.text) return block;
-        changed = true;
-        return { ...block, text };
-      });
-      return changed ? { ...message, content } : message;
-    }
     if (message.role !== 'assistant' || source?.replayState === undefined) return message;
     const state = source.replayState;
     const r = state?.response;

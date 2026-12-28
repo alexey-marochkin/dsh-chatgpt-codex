@@ -34,29 +34,6 @@ test('только доверенная копия собственного от
   }
 });
 
-test('цитаты из контрольной точки DSH не становятся якорями нового запроса Codex', () => {
-  const anchor = '\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e';
-  const quoted = { type: 'text', text: `начало${anchor} ответ${anchor}\nхвост` };
-  const checkpoint = { role: 'user', id: 'cp', source: { kind: 'compact-checkpoint', compactionId: 'generation' },
-    content: [{ type: 'text', text: 'резюме' }, quoted, { type: 'image', attachment: { attachmentId: 'file' } }] };
-  const saved = structuredClone(checkpoint);
-  const prompt = { ...checkpoint, source: { kind: 'user' } };
-  const reply = assistant();
-  reply.content[1].text += anchor;
-  const tool = { role: 'tool', content: [quoted] };
-  const [clean, input, output, receipt] = replayMessages([checkpoint, prompt, reply, tool], model, account, account, assert.fail);
-  assert.equal(clean.content[1].text, 'начало ответ\nхвост');
-  assert.equal(clean.id, checkpoint.id);
-  assert.equal(clean.source, checkpoint.source);
-  assert.equal(clean.content[0], checkpoint.content[0]);
-  assert.equal(clean.content[2], checkpoint.content[2]);
-  assert.deepEqual(checkpoint, saved);
-  assert.equal(input, prompt);
-  assert.equal(output.content, reply.content);
-  assert.equal(receipt, tool);
-  assert.equal(replayMessages([clean], model, account, account, assert.fail)[0], clean);
-});
-
 test('чужая модель, API, версия, подпись, аккаунт и несовпадающий формат не попадают в родной replay', () => {
   for (const change of [
     a => { a.source.provider = 'openai-codex'; }, a => { a.source.provider = 'other'; },
