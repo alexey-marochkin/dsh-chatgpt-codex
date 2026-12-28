@@ -363,7 +363,14 @@ async function main() {
       assert.notEqual(retry.socket, first.socket);
       assert.ok(retry.body.input.some(item => item.encrypted_content === 'synthetic_1'));
       assert.ok(retry.body.input.some(item => item.id === 'msg_1' && item.phase === 'final_answer'));
+      const anchor = '\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e';
+      const checkpoint = createUserMessage({ source: { kind: 'compact-checkpoint', compactionId: 'old' },
+        content: [{ type: 'text', text: 'Резюме' }, { type: 'text', text: `Цитата${anchor} и продолжение` }] });
+      history.push(checkpoint);
       const proxy = await run({ beforeRead() { generation = 'v1'; } });
+      assert.ok(JSON.stringify(proxy.body.input).includes('Цитата и продолжение'));
+      assert.ok(!JSON.stringify(proxy.body.input).includes('bili-anchor'));
+      assert.ok(checkpoint.content[1].text.includes(anchor));
       assert.notEqual(proxy.socket, retry.socket);
       assert.equal(proxy.body.previous_response_id, undefined);
       const again = await run();
